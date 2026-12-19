@@ -124,7 +124,7 @@ export function guessRoles(layers: PassLayer[]): Record<Role, string | null> {
     return !!(l && l.r && l.g && l.b);
   };
   return {
-    beauty: hasRGB('') ? '' : find((n) => n.includes('beauty'), (n) => n === 'rgba' || n === 'rgb'),
+    beauty: hasRGB('denoised') ? layers.find((x) => x.name.toLowerCase() === 'denoised')!.name : hasRGB('') ? '' : find((n) => n.includes('beauty'), (n) => n === 'rgba' || n === 'rgb'),
     albedo: find((n) => n.includes('sourcecolor') && n.includes('diff'), (n) => n.includes('sourcecolor'), (n) => n.includes('albedo'), (n) => n.includes('diffusefilter')),
     lighting: find((n) => n.includes('rawcomponent') && n.includes('diff'), (n) => n.includes('rawcomponent'), (n) => n.includes('rawlighting')),
     reflect: find((n) => n.includes('cessential_reflect'), (n) => n.endsWith('reflect') || n.includes('reflection')),
