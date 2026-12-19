@@ -45,6 +45,10 @@ export interface GlobalSettings {
   highlights: number; // 0..100
   saturation: number; // -100..100
   contrast: number; // -100..100
+  /** Strength of light components, % (100 = as rendered), by component key. */
+  passGain: Record<string, number>;
+  /** AO / dirt strength, 0..100 */
+  ao: number;
 }
 
 export interface EditState {
@@ -75,7 +79,7 @@ export function defaultAdjust(): Adjust {
 }
 
 export function defaultGlobal(): GlobalSettings {
-  return { exposure: 0, highlights: 0, saturation: 0, contrast: 0 };
+  return { exposure: 0, highlights: 0, saturation: 0, contrast: 0, passGain: {}, ao: 0 };
 }
 
 export function emptyMask(source: MaskSource | null): MaskSpec {

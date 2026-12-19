@@ -42,6 +42,30 @@ vec3 hsl2rgb(vec3 hsl) {
 }
 `;
 
+const PASSES_FS = `#version 300 es
+precision highp float;
+out vec4 o;
+uniform sampler2D uIn, uP0, uP1, uP2, uP3, uP4, uP5, uP6, uP7, uAO;
+uniform float uG0, uG1, uG2, uG3, uG4, uG5, uG6, uG7, uAOk;
+${COMMON}
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec4 b = texelFetch(uIn, p, 0);
+  vec3 c = b.rgb;
+  c += uG0 * texelFetch(uP0, p, 0).rgb + uG1 * texelFetch(uP1, p, 0).rgb + uG2 * texelFetch(uP2, p, 0).rgb + uG3 * texelFetch(uP3, p, 0).rgb;
+  c += uG4 * texelFetch(uP4, p, 0).rgb + uG5 * texelFetch(uP5, p, 0).rgb + uG6 * texelFetch(uP6, p, 0).rgb + uG7 * texelFetch(uP7, p, 0).rgb;
+  if (uAOk > 0.0) c *= mix(1.0, clamp(lum(texelFetch(uAO, p, 0).rgb), 0.0, 1.0), uAOk);
+  o = vec4(max(c, vec3(0.0)), b.a);
+}`;
+
+/** Whole-picture strength of render elements: gains are (strength - 1) per texture. */
+export interface PassUniforms {
+  keys: (string | null)[]; // up to 8 texture keys
+  gains: number[];
+  aoKey: string | null;
+  ao: number; // 0..1
+}
+
 const COMPOSITE_FS = `#version 300 es
 precision highp float;
 out vec4 o;
@@ -181,6 +205,7 @@ interface Program {
 export class Renderer {
   readonly gl: WebGL2RenderingContext;
   private composite: Program;
+  private passes: Program;
   private display: Program;
   private vao: WebGLVertexArrayObject;
   private textures = new Map<string, WebGLTexture>();
@@ -196,13 +221,14 @@ export class Renderer {
     if (!gl || !gl.getExtension('EXT_color_buffer_float')) throw new Error('WEBGL2');
     this.gl = gl;
     this.composite = this.program(COMPOSITE_FS);
+    this.passes = this.program(PASSES_FS);
     this.display = this.program(DISPLAY_FS);
     this.vao = gl.createVertexArray()!;
     gl.bindVertexArray(this.vao);
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    for (const p of [this.composite, this.display]) {
+    for (const p of [this.composite, this.passes, this.display]) {
       const loc = gl.getAttribLocation(p.prog, 'aPos');
       gl.enableVertexAttribArray(loc);
       gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
@@ -321,10 +347,35 @@ export class Renderer {
   }
 
   /** Runs all layers over the beauty pass. Returns false when there is no beauty. */
-  runComposite(layers: LayerUniforms[], hasAlbedoLight: boolean, hasReflect: boolean): boolean {
+  runComposite(layers: LayerUniforms[], hasAlbedoLight: boolean, hasReflect: boolean, passes: PassUniforms | null = null): boolean {
     const gl = this.gl;
     const beauty = this.textures.get('beauty');
     if (!beauty) return false;
+    let src: WebGLTexture = beauty;
+    let idx = 0;
+    const usePasses = !!passes && (passes.gains.some((g, i) => g !== 0 && passes.keys[i] && this.textures.has(passes.keys[i]!)) || (passes.ao > 0 && !!passes.aoKey && this.textures.has(passes.aoKey)));
+    if (usePasses) {
+      const q = this.passes;
+      gl.useProgram(q.prog);
+      gl.bindVertexArray(this.vao);
+      gl.viewport(0, 0, this.width, this.height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.ping[0].fbo);
+      gl.uniform1i(q.loc.uIn, 0);
+      this.bind(0, beauty, this.black);
+      for (let i = 0; i < 8; i++) {
+        const tex = passes!.keys[i] ? this.textures.get(passes!.keys[i]!) : undefined;
+        gl.uniform1i(q.loc[`uP${i}`], i + 1);
+        this.bind(i + 1, tex, this.black);
+        gl.uniform1f(q.loc[`uG${i}`], tex ? passes!.gains[i] ?? 0 : 0);
+      }
+      const ao = passes!.aoKey ? this.textures.get(passes!.aoKey) : undefined;
+      gl.uniform1i(q.loc.uAO, 9);
+      this.bind(9, ao, this.black);
+      gl.uniform1f(q.loc.uAOk, ao ? passes!.ao : 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      src = this.ping[0].tex;
+      idx = 1;
+    }
     const p = this.composite;
     gl.useProgram(p.prog);
     gl.bindVertexArray(this.vao);
@@ -338,10 +389,8 @@ export class Renderer {
     this.bind(3, this.textures.get('lighting'), this.black);
     this.bind(4, this.textures.get('reflect'), this.black);
 
-    let src: WebGLTexture = beauty;
-    let idx = 0;
     const active = layers.filter((l) => this.textures.has(l.maskKey));
-    if (active.length === 0) {
+    if (active.length === 0 && !usePasses) {
       // copy beauty through an identity pass so the result has mipmaps
       active.push({ ...IDENTITY });
     }

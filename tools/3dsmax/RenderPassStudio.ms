@@ -1,5 +1,5 @@
 ﻿/*
-  Render Pass Studio — кнопка для 3ds Max + Corona. Версия 0.5.
+  Render Pass Studio — кнопка для 3ds Max + Corona. Версия 0.6.
 
   Одна кнопка "RPS", два клика:
     1-й клик: добавляет в сцену нужные рендер-элементы Corona (если их нет).
@@ -16,7 +16,7 @@
   категория "Render Pass Studio", перетащите "RPS" на панель инструментов.
 */
 
-global RPS_VERSION = "0.5"
+global RPS_VERSION = "0.6"
 global RPS_LOG = ""
 
 -- Нужные элементы. Имена не должны совпадать с именами функций: MAXScript не различает регистр.
@@ -89,6 +89,48 @@ fn RPS_addMissing =
   try (if wasOpen then renderSceneDialog.open()) catch ()
   for n in added do RPS_say ("Добавлен: " + n)
   added
+)
+
+-- Элемент AO (Dirt): CTexmap с картой CoronaAO, имя RPS_AO. Если не получится — просто пропускаем.
+fn RPS_aoClasses =
+(
+  local el = RPS_findClass "CTexmap"
+  local ao = undefined
+  for c in textureMap.classes while ao == undefined do
+    if (c as string) == "CoronaAO" then ao = c
+  if el != undefined and ao != undefined then #(el, ao) else undefined
+)
+
+fn RPS_hasAO =
+(
+  local res = false
+  for el in RPS_sceneElements() while not res do
+    try (if (el.elementName as string) == "RPS_AO" then res = true) catch ()
+  res
+)
+
+fn RPS_needAO = (not (RPS_hasAO())) and (RPS_aoClasses() != undefined)
+
+fn RPS_addAO =
+(
+  local cls = RPS_aoClasses()
+  if cls == undefined then return false
+  local el = undefined
+  try (el = cls[1] elementName:"RPS_AO") catch (try (el = cls[1]()) catch ())
+  if el == undefined then (RPS_say "Не удалось создать элемент AO"; return false)
+  try (el.elementName = "RPS_AO") catch ()
+  local m = cls[2]()
+  local ok = false
+  try (el.texmap = m; ok = true) catch ()
+  if not ok then try (setProperty el #texmap m; ok = true) catch ()
+  if not ok then (RPS_say "Элемент AO: не удалось назначить карту CoronaAO"; return false)
+  local rem = maxOps.GetCurRenderElementMgr()
+  local wasOpen = false
+  try (wasOpen = renderSceneDialog.isOpen(); if wasOpen then renderSceneDialog.close()) catch ()
+  local res = rem.AddRenderElement el
+  try (if wasOpen then renderSceneDialog.open()) catch ()
+  if res then RPS_say "Добавлен: RPS_AO (AO / Dirt)"
+  res
 )
 
 fn RPS_pad2 v = (if v < 10 then "0" + (v as string) else (v as string))
@@ -198,9 +240,11 @@ fn RPS_run =
     return false
   )
   local missing = RPS_missingElements()
-  if missing.count > 0 then
+  local needAO = RPS_needAO()
+  if missing.count > 0 or needAO then
   (
     local added = RPS_addMissing()
+    if needAO and (RPS_addAO()) then append added "RPS_AO (AO / Dirt)"
     local msg = "Добавлены рендер-элементы:\n"
     for n in added do msg += "  • " + n + "\n"
     msg += "\nТеперь отрендерите сцену и нажмите RPS ещё раз — рендер сохранится и откроется в Render Pass Studio."

@@ -115,3 +115,5 @@ input[type=color] { width: 44px; height: 26px; border: 1px solid var(--line); bo
 .item:hover .pin-btn { opacity: .7; }
 .item .pin-btn.on { opacity: 1; color: var(--accent); }
 .item.hovered { outline: 1px solid var(--accent); }
+
+@media (max-width: 1700px) { .toolbar .brand { display: none; } }

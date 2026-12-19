@@ -7,6 +7,7 @@ import { cryptoById, cryptoNameAt, MaskCache, maskedMean, objectAnchor } from '.
 import { RAL } from './palettes';
 import { desktop, filesFromDrop, listBackups, pathOf, pickFile, pickFiles, readBackup, saveAs, writeBackup } from './platform';
 import { assemble } from './assemble';
+import { aoLayer, componentLayer, COMPONENTS } from './passes';
 import { parseProject, projectKey, ProjectFile, serializeProject } from './project';
 import { Adjust, createLayer, defaultAdjust, defaultGlobal, History, initialState, Layer, MaskSource } from './state';
 
@@ -411,6 +412,7 @@ export class App {
     const parts: Node[] = [layersSec];
     if (layer) parts.push(this.layerProps(layer));
     parts.push(this.globalProps());
+    parts.push(this.passProps());
     this.rightPanel.replaceChildren(...parts);
   }
 
@@ -759,8 +761,53 @@ export class App {
       if (!l.visible) continue;
       uniforms.push(this.layerUniforms(l, physicalOk));
     }
-    this.renderer.runComposite(uniforms, physicalOk, !!getLayer(d, d.roles.reflect));
+    this.renderer.runComposite(uniforms, physicalOk, !!getLayer(d, d.roles.reflect), this.passUniforms());
     this.needDraw = true;
+  }
+
+  /** Uploads the render elements whose strength was changed and returns their gains. */
+  private passUniforms() {
+    const d = this.doc!;
+    const g = this.history.state.global;
+    const keys: (string | null)[] = [];
+    const gains: number[] = [];
+    for (const c of COMPONENTS) {
+      const gain = (g.passGain?.[c] ?? 100) / 100 - 1;
+      const name = gain !== 0 ? componentLayer(d, c) : null;
+      const key = 'cmp:' + c;
+      if (name && !this.renderer.hasTexture(key)) this.renderer.setPass(key, layerToRGBA16(getLayer(d, name)!, d.width * d.height));
+      if (!name) this.renderer.deleteTexture(key);
+      keys.push(name ? key : null);
+      gains.push(gain);
+    }
+    let aoKey: string | null = null;
+    const ao = aoLayer(d);
+    if (ao && g.ao > 0) {
+      aoKey = 'cmp:ao';
+      if (!this.renderer.hasTexture(aoKey)) this.renderer.setPass(aoKey, layerToRGBA16(getLayer(d, ao)!, d.width * d.height));
+    } else this.renderer.deleteTexture('cmp:ao');
+    return { keys, gains, aoKey, ao: (g.ao ?? 0) / 100 };
+  }
+
+  private passProps() {
+    const d = this.doc!;
+    const g = this.history.state.global;
+    g.passGain ??= {};
+    const sec = h('div', { class: 'section' }, h('h3', {}, t('passStrength')));
+    let any = false;
+    for (const c of COMPONENTS) {
+      if (!componentLayer(d, c)) continue;
+      any = true;
+      sec.append(this.slider(t(`cmp_${c}` as Key) + ', %', g.passGain[c] ?? 100, 0, 300, 1, 100, (v) => (g.passGain[c] = v)));
+    }
+    if (aoLayer(d)) {
+      any = true;
+      sec.append(this.slider(t('cmp_ao'), g.ao ?? 0, 0, 100, 1, 0, (v) => (g.ao = v)));
+    } else {
+      sec.append(h('div', { class: 'muted small' }, t('noAO')));
+    }
+    if (!any) sec.append(h('div', { class: 'muted small' }, t('noComponents')));
+    return sec;
   }
 
   private layerUniforms(l: Layer, physicalOk: boolean): LayerUniforms {
@@ -1400,7 +1447,7 @@ export class App {
         this.uploadRole(r);
       }
     }
-    const state = { ...initialState(), ...p.state, pins: p.state.pins ?? [], global: { ...defaultGlobal(), ...p.state.global } };
+    const state = { ...initialState(), ...p.state, pins: p.state.pins ?? [], global: { ...defaultGlobal(), ...p.state.global, passGain: { ...p.state.global?.passGain } } };
     state.layers = state.layers.map((l) => ({ ...l, adjust: { ...defaultAdjust(), ...l.adjust } }));
     this.history.reset(state);
     this.invalidateMasks();
