@@ -52,6 +52,12 @@ function groupLayers(channels: ExrChannel[]): PassLayer[] {
   const extra: ExrChannel[] = [];
   for (const ch of channels) {
     const dot = ch.name.lastIndexOf('.');
+    // A channel without a dot is part of the main RGBA only if it is R, G, B, A (or similar);
+    // otherwise (e.g. Corona "CGeometry_ZDepth") it is a single-channel pass of its own.
+    if (dot < 0 && !SUFFIX[ch.name.toLowerCase()]) {
+      map.set(ch.name, { name: ch.name, r: ch });
+      continue;
+    }
     const layer = dot >= 0 ? ch.name.slice(0, dot) : '';
     const suffix = (dot >= 0 ? ch.name.slice(dot + 1) : ch.name).toLowerCase();
     let slot = SUFFIX[suffix];
@@ -126,8 +132,9 @@ export function guessRoles(layers: PassLayer[]): Record<Role, string | null> {
   return {
     beauty: hasRGB('denoised') ? layers.find((x) => x.name.toLowerCase() === 'denoised')!.name : hasRGB('') ? '' : find((n) => n.includes('beauty'), (n) => n === 'rgba' || n === 'rgb'),
     albedo: find((n) => n.includes('sourcecolor') && n.includes('diff'), (n) => n.includes('sourcecolor'), (n) => n.includes('albedo'), (n) => n.includes('diffusefilter')),
-    lighting: find((n) => n.includes('rawcomponent') && n.includes('diff'), (n) => n.includes('rawcomponent'), (n) => n.includes('rawlighting')),
-    reflect: find((n) => n.includes('cessential_reflect'), (n) => n.endsWith('reflect') || n.includes('reflection')),
+    // Corona CXR stores denoised copies ("Denoised<element>"): prefer them so recolored areas stay clean.
+    lighting: find((n) => n === 'denoisedcshading_rawcomponent', (n) => n.includes('rawcomponent') && n.includes('diff') && !n.startsWith('sqr'), (n) => n.includes('rawcomponent') && !n.startsWith('sqr'), (n) => n.includes('rawlighting')),
+    reflect: find((n) => n === 'denoisedcessential_reflect', (n) => n.includes('cessential_reflect') && !n.startsWith('sqr'), (n) => (n.endsWith('reflect') || n.includes('reflection')) && !n.startsWith('sqr')),
     mtlid: find((n) => n.includes('cmasking_id'), (n) => n.includes('mtlid') || n.includes('materialid')),
     wire: find((n) => n.includes('wirecolor')),
   };
@@ -136,7 +143,9 @@ export function guessRoles(layers: PassLayer[]): Record<Role, string | null> {
 export function buildDoc(img: ExrImage, fileName: string, fileSize: number, filePath?: string): Doc {
   const all = groupLayers(img.channels);
   const { crypto, used } = parseCrypto(img, all);
-  const layers = all.filter((l) => !used.has(l.name));
+  // Hide Cryptomatte ranks and Corona's internal denoiser/variance data.
+  const internal = (n: string) => /^(sqr|optixnormals$|corona_fb_weights$|cinfo_)/i.test(n);
+  const layers = all.filter((l) => !used.has(l.name) && !internal(l.name));
   return {
     fileName,
     filePath,
