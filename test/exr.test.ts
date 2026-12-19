@@ -61,3 +61,17 @@ describe('readExr', () => {
     expect(all.some((m) => 'Шкаф_фасад' in m)).toBe(true);
   });
 });
+
+describe('channel filter', () => {
+  it('skips unwanted channels, reports them and keeps the rest identical', () => {
+    const b = readFileSync(join(dir, 'scene_zip.exr'));
+    const buf = () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+    const full = readExr(buf());
+    const prefix = full.channels.find((c) => c.name.includes('.'))!.name.split('.')[0];
+    const part = readExr(buf(), undefined, (n) => !n.startsWith(prefix + '.'));
+    expect(part.skipped!.length).toBeGreaterThan(0);
+    expect(part.skipped!.every((n) => n.startsWith(prefix + '.'))).toBe(true);
+    expect(part.channels.length).toBe(full.channels.length - part.skipped!.length);
+    for (const c of part.channels) expect(Buffer.from(c.data.buffer).equals(Buffer.from(full.channels.find((f) => f.name === c.name)!.data.buffer))).toBe(true);
+  });
+});

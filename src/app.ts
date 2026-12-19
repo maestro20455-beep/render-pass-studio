@@ -1,6 +1,7 @@
 // Application controller and UI.
 import { buildDoc, Doc, getLayer, imageToLayer, isLossy, layerLabel, layerToRGBA16, Role, ROLES, sampleLayer } from './doc';
 import type { ExrImage } from './exr/reader';
+import type { LoadMode } from './exr/wanted';
 import { Renderer, LayerUniforms, DisplayOptions, PassUniforms } from './gl';
 import { getLang, hasKey, Key, setLang, t } from './i18n';
 import { cryptoById, cryptoNameAt, MaskCache, maskedMean, objectAnchor } from './masks';
@@ -275,8 +276,9 @@ export class App {
     const passes = h('div', { class: 'section adv' }, h('h3', {}, t('passes')));
     for (const role of ROLES) {
       const sel = h('select', {
-        onchange: (e: Event) => {
+        onchange: async (e: Event) => {
           const v = (e.target as HTMLSelectElement).value;
+          if (v !== '\u0000' && !getLayer(d, v) && !(await this.loadExtra([v]))) return this.renderAll();
           d.roles[role] = v === '\u0000' ? null : v;
           this.uploadRole(role);
           this.invalidateMasks();
@@ -284,8 +286,8 @@ export class App {
         },
       });
       sel.append(h('option', { value: '\u0000' }, t('none')));
-      for (const l of d.layers) {
-        sel.append(h('option', { value: l.name, selected: d.roles[role] === l.name }, layerLabel(l.name)));
+      for (const n of this.allLayerNames(d)) {
+        sel.append(h('option', { value: n, selected: d.roles[role] === n }, layerLabel(n)));
       }
       passes.append(h('label', { class: 'row' }, h('span', {}, t(`role_${role}` as Key)), sel));
     }
@@ -594,17 +596,20 @@ export class App {
     sec.append(this.slider(t('saturation'), g.saturation, -100, 100, 1, 0, (v) => ((g.saturation = v), (this.needDraw = true)), 'adv'));
     sec.append(this.slider(t('contrast'), g.contrast, -100, 100, 1, 0, (v) => ((g.contrast = v), (this.needDraw = true)), 'adv'));
     const viewSel = h('select', {
-      onchange: (e: Event) => {
+      onchange: async (e: Event) => {
         const v = (e.target as HTMLSelectElement).value;
+        if (v.startsWith('pass:') && !getLayer(d, v.slice(5)) && !(await this.loadExtra([v.slice(5)]))) return this.renderRight();
         this.setView(v || null);
+        this.renderRight();
       },
     });
     viewSel.append(h('option', { value: '' }, t('viewResult')));
     // where a denoised version of an element exists, list only that one
-    const names = new Set(d.layers.map((l) => l.name.toLowerCase()));
-    for (const l of d.layers) {
-      if (names.has('denoised' + l.name.toLowerCase())) continue;
-      viewSel.append(h('option', { value: `pass:${l.name}`, selected: this.viewKey === `pass:${l.name}` }, layerLabel(l.name)));
+    const all = this.allLayerNames(d);
+    const names = new Set(all.map((n) => n.toLowerCase()));
+    for (const n of all) {
+      if (names.has('denoised' + n.toLowerCase())) continue;
+      viewSel.append(h('option', { value: `pass:${n}`, selected: this.viewKey === `pass:${n}` }, layerLabel(n)));
     }
     for (const c of d.crypto) viewSel.append(h('option', { value: `crypto:${c.name}`, selected: this.viewKey === `crypto:${c.name}` }, `${t('cryptoView')}: ${c.name}`));
     sec.append(h('label', { class: 'row adv' }, h('span', {}, t('view')), viewSel));
@@ -1159,6 +1164,36 @@ export class App {
     }
   }
 
+  /** Loaded layers plus those that can still be loaded from the file. */
+  private allLayerNames(d: Doc): string[] {
+    return [...d.layers.map((l) => l.name), ...(d.unloaded ?? [])].sort((a, b) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b)));
+  }
+
+  /** Reads more layers from the open file (those skipped at opening). Returns false on failure. */
+  private async loadExtra(names: string[]): Promise<boolean> {
+    const d = this.doc;
+    const src = d?.source;
+    const want = names.filter((n) => d?.unloaded?.includes(n));
+    if (!d || !want.length) return !!d && names.every((n) => !!getLayer(d, n));
+    if (!src || (!src.file && !(src.path && desktop))) return false;
+    const label = `${t('loading')} ${want.map(layerLabel).join(', ')}`;
+    this.showProgress(label, 0);
+    try {
+      const buffer = src.path && desktop ? await desktop.readFile(src.path) : undefined;
+      const img = await decodeInWorker(src.file ?? new File([], d.fileName), buffer, (f) => this.showProgress(label, f), { only: want });
+      const sub = buildDoc(img, d.fileName, d.fileSize);
+      for (const l of sub.layers) if (!getLayer(d, l.name)) d.layers.push(l);
+      d.layers.sort((a, b) => (a.name === '' ? -1 : b.name === '' ? 1 : a.name.localeCompare(b.name)));
+      d.unloaded = d.unloaded!.filter((n) => !want.includes(n));
+      return want.every((n) => !!getLayer(d, n));
+    } catch (err) {
+      this.toast(`${t('errGeneric')}: ${(err as Error).message}`, 'error');
+      return false;
+    } finally {
+      this.overlay.hidden = !!this.doc;
+    }
+  }
+
   private copyText(text: string) {
     const done = () => this.toast(t('cpCopied', { c: text }));
     const fallback = () => {
@@ -1358,7 +1393,7 @@ export class App {
       for (const f of files) {
         const label = `${t('loading')} ${f.name} (${parts.length + 1}/${files.length})`;
         this.showProgress(label, done / total);
-        parts.push({ fileName: f.name, doc: await this.decodeAny(f, undefined, pathOf(f), (x) => this.showProgress(label, (done + x * f.size) / total)) });
+        parts.push({ fileName: f.name, doc: await this.decodeAny(f, undefined, pathOf(f), (x) => this.showProgress(label, (done + x * f.size) / total), true) });
         done += f.size;
       }
       const { doc, skipped } = assemble(parts);
@@ -1376,10 +1411,10 @@ export class App {
     }
   }
 
-  private async decodeAny(file: File, buffer: ArrayBuffer | undefined, path: string | undefined, onProgress: (f: number) => void): Promise<Doc> {
+  private async decodeAny(file: File, buffer: ArrayBuffer | undefined, path: string | undefined, onProgress: (f: number) => void, full = false): Promise<Doc> {
     if (/\.(exr|cxr)$/i.test(file.name)) {
-      const img = await decodeInWorker(file, buffer, onProgress);
-      return buildDoc(img, file.name, file.size, path);
+      const img = await decodeInWorker(file, buffer, onProgress, full ? 'all' : 'default');
+      return buildDoc(img, file.name, file.size, path, file);
     }
     const { rgba, width, height } = await decodeImage(file);
     return {
@@ -1472,7 +1507,7 @@ export class App {
     try {
       let layer;
       if (/\.(exr|cxr)$/i.test(file.name)) {
-        const img = await decodeInWorker(file, undefined, () => {});
+        const img = await decodeInWorker(file, undefined, () => {}, 'all');
         const sub = buildDoc(img, file.name, file.size);
         if (sub.width !== d.width || sub.height !== d.height) throw new Error(t('passSizeMismatch'));
         const base = file.name.replace(/\.[^.]+$/, '');
@@ -1520,12 +1555,24 @@ export class App {
 
   private applyProject(p: ProjectFile) {
     const d = this.doc!;
+    const later: [Role, string][] = [];
     for (const r of ROLES) {
       const v = p.roles?.[r];
       if (v !== undefined && (v === null || getLayer(d, v))) {
         d.roles[r] = v;
         this.uploadRole(r);
-      }
+      } else if (v && d.unloaded?.includes(v)) later.push([r, v]);
+    }
+    if (later.length) {
+      void this.loadExtra(later.map(([, v]) => v)).then((ok) => {
+        if (!ok) return;
+        for (const [r, v] of later) {
+          d.roles[r] = v;
+          this.uploadRole(r);
+        }
+        this.invalidateMasks();
+        this.renderAll();
+      });
     }
     const state = { ...initialState(), ...p.state, pins: p.state.pins ?? [], global: { ...defaultGlobal(), ...p.state.global, passGain: { ...p.state.global?.passGain } } };
     state.layers = state.layers.map((l) => ({ ...l, adjust: { ...defaultAdjust(), ...l.adjust } }));
@@ -1664,7 +1711,7 @@ export class App {
 
 // ---- helpers ----------------------------------------------------------------
 
-function decodeInWorker(file: File, buffer: ArrayBuffer | undefined, onProgress: (f: number) => void): Promise<ExrImage> {
+function decodeInWorker(file: File, buffer: ArrayBuffer | undefined, onProgress: (f: number) => void, mode: LoadMode = 'default'): Promise<ExrImage> {
   return new Promise((resolve, reject) => {
     const w = new Worker(new URL('./exr/worker.ts', import.meta.url), { type: 'module' });
     w.onmessage = (e) => {
@@ -1682,8 +1729,8 @@ function decodeInWorker(file: File, buffer: ArrayBuffer | undefined, onProgress:
       w.terminate();
       reject(new Error(e.message));
     };
-    if (buffer) w.postMessage({ buffer }, [buffer]);
-    else w.postMessage({ file });
+    if (buffer) w.postMessage({ buffer, mode }, [buffer]);
+    else w.postMessage({ file, mode });
   });
 }
 

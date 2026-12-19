@@ -35,6 +35,10 @@ export interface Doc {
   layers: PassLayer[];
   crypto: CryptoLayer[];
   roles: Record<Role, string | null>;
+  /** Layers that exist in the file but were not decoded yet (loaded on demand). */
+  unloaded?: string[];
+  /** Where the file can be read again to load more layers. */
+  source?: { file?: File; path?: string };
 }
 
 const SUFFIX: Record<string, 'r' | 'g' | 'b' | 'a'> = {
@@ -47,7 +51,7 @@ export function layerLabel(name: string): string {
   return name === '' ? 'RGBA' : name;
 }
 
-function groupLayers(channels: ExrChannel[]): PassLayer[] {
+export function groupLayers(channels: ExrChannel[]): PassLayer[] {
   const map = new Map<string, PassLayer>();
   const extra: ExrChannel[] = [];
   for (const ch of channels) {
@@ -140,13 +144,20 @@ export function guessRoles(layers: PassLayer[]): Record<Role, string | null> {
   };
 }
 
-export function buildDoc(img: ExrImage, fileName: string, fileSize: number, filePath?: string): Doc {
+export function buildDoc(img: ExrImage, fileName: string, fileSize: number, filePath?: string, file?: File): Doc {
   const all = groupLayers(img.channels);
   const { crypto, used } = parseCrypto(img, all);
   // Hide Cryptomatte ranks and Corona's internal denoiser/variance data.
   const internal = (n: string) => /^(sqr|optixnormals$|corona_fb_weights$|cinfo_)/i.test(n);
   const layers = all.filter((l) => !used.has(l.name) && !internal(l.name));
+  let unloaded: string[] | undefined;
+  if (img.skipped?.length) {
+    const stub = img.skipped.map((name) => ({ name, type: 'half' as const, data: new Uint16Array(0) }));
+    unloaded = groupLayers(stub).map((l) => l.name).filter((n) => !internal(n) && !layers.some((l) => l.name === n));
+  }
   return {
+    unloaded,
+    source: { file, path: filePath },
     fileName,
     filePath,
     fileSize,

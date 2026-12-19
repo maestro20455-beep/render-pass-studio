@@ -19,7 +19,12 @@ export interface ExrImage {
   /** Header attributes of the first part (plus merged string attributes of other parts). */
   header: Record<string, unknown>;
   compression: string;
+  /** Names of channels that were present in the file but not decoded (when a filter was given). */
+  skipped?: string[];
 }
+
+/** Returns false for channels that should not be decoded (saves time after decompression and memory). */
+export type ChannelFilter = (channelName: string, header: Record<string, any>) => boolean;
 
 interface RawChannel {
   name: string;
@@ -49,7 +54,7 @@ const BLOCK_HEIGHT: Record<string, number> = {
 
 export class ExrError extends Error {}
 
-export function readExr(buffer: ArrayBuffer, onProgress?: (fraction: number) => void): ExrImage {
+export function readExr(buffer: ArrayBuffer, onProgress?: (fraction: number) => void, filter?: ChannelFilter): ExrImage {
   const view = new DataView(buffer);
   const bytes = new Uint8Array(buffer);
   if (buffer.byteLength < 8 || view.getUint32(0, true) !== 20000630) {
@@ -114,6 +119,7 @@ export function readExr(buffer: ArrayBuffer, onProgress?: (fraction: number) => 
   }
 
   const channels: ExrChannel[] = [];
+  const skipped: string[] = [];
   const mergedHeader: Record<string, unknown> = { ...first };
   const totalChunks = partTables.reduce((a, t) => a + t.length, 0);
   let doneChunks = 0;
@@ -136,9 +142,11 @@ export function readExr(buffer: ArrayBuffer, onProgress?: (fraction: number) => 
     const planes = rawChannels.map((ch) => {
       const n = width * height;
       const type = TYPE_NAMES[ch.pixelType];
-      const data = type === 'half' ? new Uint16Array(n) : type === 'float' ? new Float32Array(n) : new Uint32Array(n);
       let name = ch.name;
       if (multiPart && partName && partIndex > 0 && !name.includes('.')) name = `${partName}.${name}`;
+      const keep = !filter || filter(name, mergedHeader);
+      if (!keep) skipped.push(name);
+      const data = !keep ? null : type === 'half' ? new Uint16Array(n) : type === 'float' ? new Float32Array(n) : new Uint32Array(n);
       return { name, type, data, bytes: BYTES[ch.pixelType] };
     });
     const pixelBytes = planes.reduce((a, p) => a + p.bytes, 0);
@@ -210,7 +218,7 @@ export function readExr(buffer: ArrayBuffer, onProgress?: (fraction: number) => 
         const y = startY + ly + dw.yMin - dw0.yMin;
         for (const p of planes) {
           const n = columns * p.bytes;
-          if (y >= 0 && y < height && dstX >= 0 && dstX + columns <= width) {
+          if (p.data && y >= 0 && y < height && dstX >= 0 && dstX + columns <= width) {
             const dst = new Uint8Array(p.data.buffer, (y * width + dstX) * p.bytes, n);
             dst.set(src.subarray(lineOffset, lineOffset + n));
           }
@@ -220,9 +228,9 @@ export function readExr(buffer: ArrayBuffer, onProgress?: (fraction: number) => 
       doneChunks++;
       if (onProgress && (doneChunks & 31) === 0) onProgress(doneChunks / totalChunks);
     }
-    for (const p of planes) channels.push({ name: p.name, type: p.type, data: p.data });
+    for (const p of planes) if (p.data) channels.push({ name: p.name, type: p.type, data: p.data });
   });
 
   onProgress?.(1);
-  return { width, height, channels, header: mergedHeader, compression: first.compression };
+  return { width, height, channels, header: mergedHeader, compression: first.compression, skipped: filter ? skipped : undefined };
 }
