@@ -20,7 +20,7 @@ html, body, #app { margin: 0; height: 100%; overflow: hidden; }
 button, select, input { font: inherit; color: inherit; }
 
 .toolbar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: nowrap; overflow-x: auto; }
-.toolbar .brand { font-weight: 600; letter-spacing: .3px; margin-right: 10px; color: var(--accent2); }
+.toolbar .brand { white-space: nowrap; font-weight: 600; letter-spacing: .3px; margin-right: 10px; color: var(--accent2); }
 .toolbar .grow { flex: 1; }
 .toolbar .sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
 .toolbar .label { color: var(--muted); }
@@ -100,3 +100,18 @@ input[type=color] { width: 44px; height: 26px; border: 1px solid var(--line); bo
 .toast { position: fixed; bottom: 40px; left: 50%; transform: translateX(-50%); background: var(--panel2); border: 1px solid var(--line); padding: 10px 16px; border-radius: 8px; z-index: 20; max-width: 640px; transition: opacity .5s; box-shadow: 0 6px 24px rgba(0,0,0,.4); }
 .toast.error { border-color: var(--danger); }
 .toast.hide { opacity: 0; }
+
+/* hover tooltip and object markers on the render */
+.panel.left.collapsed { display: none; }
+.hover-tip { position: absolute; pointer-events: none; z-index: 5; background: rgba(20,21,23,.92); color: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font-size: 12px; white-space: nowrap; max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
+.hover-tip .sub { color: var(--accent2); margin-left: 6px; }
+.hover-tip[hidden] { display: none; }
+.pins { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 4; }
+.pin { position: absolute; transform: translate(-50%, -50%); pointer-events: auto; display: flex; align-items: center; gap: 6px; padding: 3px 9px 3px 4px; border-radius: 999px; background: rgba(20,21,23,.82); color: #fff; border: 1px solid rgba(255,255,255,.25); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; max-width: 220px; }
+.pin:hover, .pin.active { border-color: var(--accent); background: rgba(40,32,22,.92); }
+.pin .dot { width: 14px; height: 14px; border-radius: 50%; border: 2px solid #fff; flex: none; background: var(--accent); }
+.pin .txt { overflow: hidden; text-overflow: ellipsis; }
+.item .pin-btn { margin-left: auto; opacity: .25; border: 0; background: none; color: inherit; cursor: pointer; padding: 0 2px; font-size: 13px; }
+.item:hover .pin-btn { opacity: .7; }
+.item .pin-btn.on { opacity: 1; color: var(--accent); }
+.item.hovered { outline: 1px solid var(--accent); }

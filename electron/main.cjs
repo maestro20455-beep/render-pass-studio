@@ -174,6 +174,25 @@ ipcMain.handle('list-render-files', async (_e, p) => {
   return names.filter((n) => /\.(exr|cxr|png|jpe?g)$/i.test(n)).map((n) => path.join(p, n));
 });
 
+ipcMain.handle('newest-render', async (_e, dir) => {
+  let names;
+  try {
+    names = await fs.readdir(dir);
+  } catch {
+    return null;
+  }
+  let best = null;
+  for (const n of names) {
+    if (!/\.(cxr|exr)$/i.test(n)) continue;
+    const p = path.join(dir, n);
+    try {
+      const st = await fs.stat(p);
+      if (st.isFile() && (!best || st.mtimeMs > best.time)) best = { path: p, time: st.mtimeMs };
+    } catch {}
+  }
+  return best;
+});
+
 ipcMain.handle('get-initial-file', () => {
   const f = initialFile;
   initialFile = null;

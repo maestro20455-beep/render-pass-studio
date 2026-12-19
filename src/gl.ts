@@ -95,10 +95,10 @@ void main() {
 const DISPLAY_FS = `#version 300 es
 precision highp float;
 out vec4 o;
-uniform sampler2D uImg, uOrig, uMask;
+uniform sampler2D uImg, uOrig, uMask, uHover;
 uniform vec2 uImgSize, uPan;
 uniform float uZoom, uCanvasH, uSplit, uExposure, uHighlights, uSat, uContrast;
-uniform bool uShowMask, uRawDisplay, uFlipForExport;
+uniform bool uShowMask, uRawDisplay, uFlipForExport, uHoverOn;
 ${COMMON}
 vec3 tone(vec3 c) {
   c *= uExposure;
@@ -125,6 +125,15 @@ void main() {
   if (uShowMask && !before) {
     float m = texture(uMask, uv).r;
     c = mix(c, vec3(1.0, 0.25, 0.55), m * 0.5);
+  }
+  if (uHoverOn) {
+    // light tint inside the hovered object and a bright outline at its edge
+    float m = texture(uHover, uv).r;
+    vec2 px = 1.5 / (uImgSize * uZoom);
+    float e = max(max(abs(texture(uHover, uv + vec2(px.x, 0.0)).r - m), abs(texture(uHover, uv - vec2(px.x, 0.0)).r - m)),
+                  max(abs(texture(uHover, uv + vec2(0.0, px.y)).r - m), abs(texture(uHover, uv - vec2(0.0, px.y)).r - m)));
+    c = mix(c, vec3(1.0), m * 0.18);
+    c = mix(c, vec3(1.0, 0.82, 0.45), clamp(e * 2.0, 0.0, 1.0));
   }
   if (uSplit >= 0.0 && abs(frag.x - uSplit) < 1.0) c = vec3(1.0);
   o = vec4(c, 1.0);
@@ -154,6 +163,7 @@ export interface DisplayOptions {
   panY: number;
   split: number | null;
   showMaskKey: string | null;
+  hoverKey?: string | null;
   exposure: number;
   highlights: number;
   saturation: number;
@@ -377,6 +387,10 @@ export class Renderer {
     gl.uniform1i(p.loc.uImg, 0);
     gl.uniform1i(p.loc.uOrig, 1);
     gl.uniform1i(p.loc.uMask, 2);
+    gl.uniform1i(p.loc.uHover, 3);
+    const hoverTex = o.hoverKey && !forExport ? this.textures.get(o.hoverKey) : undefined;
+    this.bind(3, hoverTex, this.emptyMask);
+    gl.uniform1i(p.loc.uHoverOn, hoverTex ? 1 : 0);
     this.bind(0, viewTex ?? result, this.black);
     this.bind(1, this.textures.get('beauty'), this.black);
     this.bind(2, o.showMaskKey ? this.textures.get(o.showMaskKey) : undefined, this.emptyMask);
@@ -412,7 +426,7 @@ export class Renderer {
     const fbo = gl.createFramebuffer()!;
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    this.drawDisplay({ ...o, zoom: 1, panX: 0, panY: 0, split: null, showMaskKey: null, viewKey: null }, w, h, true);
+    this.drawDisplay({ ...o, zoom: 1, panX: 0, panY: 0, split: null, showMaskKey: null, hoverKey: null, viewKey: null }, w, h, true);
     const out = new Uint8ClampedArray(w * h * 4);
     gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, out);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);

@@ -166,3 +166,32 @@ export class MaskCache {
     this.map.clear();
   }
 }
+
+/** A point inside the object, near its centre of mass, for placing a marker. Null if not visible. */
+export function objectAnchor(c: CryptoLayer, name: string, width: number, height: number): [number, number] | null {
+  const id = idFromName(c, name);
+  const r0 = c.ranks[0];
+  if (id === undefined || !r0) return null;
+  const n = width * height;
+  let sx = 0, sy = 0, cnt = 0;
+  for (let i = 0; i < n; i++) {
+    if (r0.id[i] === id && r0.cov[i] > 0.5) {
+      sx += i % width;
+      sy += (i / width) | 0;
+      cnt++;
+    }
+  }
+  if (!cnt) return null;
+  const cx = sx / cnt, cy = sy / cnt;
+  const ci = Math.round(cy) * width + Math.round(cx);
+  if (r0.id[ci] === id) return [cx, cy];
+  // centre falls outside (e.g. an L-shaped object): take the object pixel nearest to it
+  let best = -1, bd = Infinity;
+  for (let i = 0; i < n; i++) {
+    if (r0.id[i] !== id || r0.cov[i] <= 0.5) continue;
+    const dx = (i % width) - cx, dy = ((i / width) | 0) - cy;
+    const d = dx * dx + dy * dy;
+    if (d < bd) { bd = d; best = i; }
+  }
+  return [best % width, (best / width) | 0];
+}

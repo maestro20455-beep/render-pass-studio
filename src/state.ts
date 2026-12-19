@@ -51,6 +51,8 @@ export interface EditState {
   layers: Layer[];
   global: GlobalSettings;
   activeLayer: string | null;
+  /** Objects shown as markers on the render (Cryptomatte names). */
+  pins: string[];
 }
 
 export function defaultAdjust(): Adjust {
@@ -91,7 +93,7 @@ export function createLayer(name: string, source: MaskSource | null): Layer {
 }
 
 export function initialState(): EditState {
-  return { layers: [], global: defaultGlobal(), activeLayer: null };
+  return { layers: [], global: defaultGlobal(), activeLayer: null, pins: [] };
 }
 
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));

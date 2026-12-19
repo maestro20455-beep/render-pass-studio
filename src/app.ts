@@ -3,7 +3,7 @@ import { buildDoc, Doc, getLayer, imageToLayer, isLossy, layerLabel, layerToRGBA
 import type { ExrImage } from './exr/reader';
 import { Renderer, LayerUniforms, DisplayOptions } from './gl';
 import { getLang, hasKey, Key, setLang, t } from './i18n';
-import { cryptoById, cryptoNameAt, MaskCache, maskedMean } from './masks';
+import { cryptoById, cryptoNameAt, MaskCache, maskedMean, objectAnchor } from './masks';
 import { RAL } from './palettes';
 import { desktop, filesFromDrop, listBackups, pathOf, pickFile, pickFiles, readBackup, saveAs, writeBackup } from './platform';
 import { assemble } from './assemble';
@@ -67,6 +67,13 @@ export class App {
   private needComposite = false;
   private needDraw = false;
   private objectFilter = '';
+  private hoverName: string | null = null;
+  private hoverTip!: HTMLElement;
+  private pinLayer!: HTMLElement;
+  private anchors = new Map<string, [number, number] | null>();
+  private showPins = localStorage.getItem('rps.pins') !== 'off';
+  private listCollapsed = localStorage.getItem('rps.list') === 'off';
+  private scrollToSelected = false;
 
   private root: HTMLElement;
   private canvas!: HTMLCanvasElement;
@@ -130,7 +137,7 @@ export class App {
         await this.loadProject(parseProject(new TextDecoder().decode(buf)), path);
       } else {
         const buf = await desktop.readFile(path);
-        await this.openFile(new File([], name), { path, buffer: buf });
+        await this.openFile(new File([], name), { path, buffer: buf, keepEdits: this.sameScene(name) });
       }
     } catch (err) {
       this.toast(`${t('errGeneric')}: ${(err as Error).message}`, 'error');
@@ -146,7 +153,10 @@ export class App {
     this.canvas = h('canvas', { class: 'view' });
     this.overlay = h('div', { class: 'overlay', hidden: true });
     this.status = h('footer', { class: 'status' });
-    this.viewport = h('section', { class: 'viewport' }, this.canvas, this.overlay);
+    this.hoverTip = h('div', { class: 'hover-tip', hidden: true });
+    this.pinLayer = h('div', { class: 'pins' });
+    this.viewport = h('section', { class: 'viewport' }, this.canvas, this.pinLayer, this.hoverTip, this.overlay);
+    if (this.listCollapsed) this.leftPanel.classList.add('collapsed');
     this.root.append(this.toolbar, h('main', { class: 'main' }, this.leftPanel, this.viewport, this.rightPanel), this.status);
   }
 
@@ -179,6 +189,10 @@ export class App {
       this.btn('↶', () => this.undo(), { title: `${t('undo')} (Ctrl+Z)`, disabled: !this.history.canUndo }),
       this.btn('↷', () => this.redo(), { title: `${t('redo')} (Ctrl+Y)`, disabled: !this.history.canRedo }),
       this.btn(t('beforeAfter'), () => this.toggleSplit(), { active: this.split !== null, disabled: !hasDoc, title: 'B' }),
+      this.btn(t('refresh'), () => void this.refresh(), { disabled: !desktop || !this.doc?.filePath, title: desktop ? t('refreshTip') : t('refreshDesktopOnly') }),
+      h('span', { class: 'sep' }),
+      this.btn(t('listToggle'), () => this.toggleList(), { active: !this.listCollapsed, title: t('listToggleTip') }),
+      this.btn(t('pinsToggle'), () => this.togglePins(), { active: this.showPins, disabled: !hasDoc, title: t('pinsToggleTip') }),
       h('span', { class: 'grow' }),
       h('span', { class: 'label' }, t('mode') + ':'),
       this.btn(t('simple'), () => this.setMode(true), { active: this.simple }),
@@ -311,6 +325,7 @@ export class App {
   private renderObjectList(list: HTMLElement, names: string[], layer: Layer | null) {
     const f = this.objectFilter.toLowerCase();
     const selected = new Set(layer?.mask.items ?? []);
+    const pins = new Set(this.history.state.pins);
     const sorted = names.filter((n) => !f || n.toLowerCase().includes(f)).sort((a, b) => a.localeCompare(b));
     list.replaceChildren(
       ...sorted.slice(0, 2000).map((n) =>
@@ -319,12 +334,27 @@ export class App {
           {
             class: `item clickable ${selected.has(n) ? 'selected' : ''}`,
             title: n,
+            'data-name': n,
             onclick: (e: MouseEvent) => this.pickItem(n, e.shiftKey ? 'add' : e.altKey ? 'remove' : 'toggle'),
+            onmouseenter: () => this.setHover(n),
+            onmouseleave: () => this.setHover(null),
           },
-          n,
+          h('span', { class: 'grow' }, n),
+          h('button', {
+            class: `pin-btn ${pins.has(n) ? 'on' : ''}`,
+            title: pins.has(n) ? t('pinRemove') : t('pinAdd'),
+            onclick: (e: MouseEvent) => {
+              e.stopPropagation();
+              this.togglePin(n);
+            },
+          }, '●'),
         ),
       ),
     );
+    if (this.scrollToSelected) {
+      this.scrollToSelected = false;
+      requestAnimationFrame(() => list.querySelector('.item.selected')?.scrollIntoView({ block: 'nearest' }));
+    }
   }
 
   // ---- right panel: layers and adjustments ------------------------------
@@ -773,6 +803,7 @@ export class App {
       panY: this.view.panY,
       split: this.split === null ? null : this.split * this.canvas.width,
       showMaskKey: this.showMask && layer ? 'mask:' + layer.id : null,
+      hoverKey: this.hoverName ? 'hover' : null,
       exposure: g.exposure,
       highlights: g.highlights / 100,
       saturation: g.saturation / 100,
@@ -786,6 +817,7 @@ export class App {
     this.needDraw = false;
     if (!this.doc) return;
     this.renderer.draw(this.displayOptions());
+    this.renderPins();
   }
 
   private setView(key: string | null) {
@@ -815,6 +847,11 @@ export class App {
     const hh = Math.max(1, Math.round(r.height * dpr));
     if (this.canvas.width !== w || this.canvas.height !== hh) {
       const first = this.canvas.width <= 300;
+      if (!first) {
+        // keep the image centred when a panel is shown or hidden
+        this.view.panX += (w - this.canvas.width) / 2;
+        this.view.panY += (hh - this.canvas.height) / 2;
+      }
       this.canvas.width = w;
       this.canvas.height = hh;
       if (first) this.fit();
@@ -896,6 +933,11 @@ export class App {
       }
       this.hover(e);
     });
+    c.addEventListener('pointerleave', (e) => {
+      if (drag) return;
+      this.setHover(null);
+      this.showTip(e, null);
+    });
     c.addEventListener('pointerup', (e) => {
       const wasDrag = drag;
       drag = null;
@@ -914,6 +956,8 @@ export class App {
     const p = this.toImage(e);
     if (!d || !p) {
       this.setStatus('');
+      this.setHover(null);
+      this.showTip(e, null);
       return;
     }
     const [x, y] = p;
@@ -923,6 +967,8 @@ export class App {
       const c = cryptoById(d, src.layer);
       const name = c ? cryptoNameAt(c, x, y, d.width) : null;
       if (name) info += `  ·  ${name}`;
+      this.setHover(name);
+      this.showTip(e, name);
     } else if (src?.kind === 'color') {
       const col = sampleLayer(getLayer(d, src.layer), x, y, d.width);
       info += `  ·  ${col.map((v) => v.toFixed(3)).join(' ')}`;
@@ -942,10 +988,169 @@ export class App {
     if (src.kind === 'crypto') {
       const c = cryptoById(d, src.layer);
       const name = c ? cryptoNameAt(c, x, y, d.width) : null;
-      if (name) this.pickItem(name, mode);
+      if (name) {
+        this.scrollToSelected = true;
+        this.pickItem(name, mode);
+      }
     } else {
       const col = sampleLayer(getLayer(d, src.layer), x, y, d.width);
       this.pickColor(col, src, mode);
+    }
+  }
+
+  // ---- hover highlight, markers, refresh ------------------------------
+
+  private cryptoSource() {
+    const src = this.activeLayer()?.mask.source ?? this.defaultSource();
+    return src?.kind === 'crypto' && this.doc ? cryptoById(this.doc, src.layer) ?? null : null;
+  }
+
+  /** Highlights an object on the render (from the canvas, the list or a marker). */
+  private setHover(name: string | null) {
+    if (name === this.hoverName) return;
+    this.hoverName = name;
+    const d = this.doc;
+    const src = this.activeLayer()?.mask.source ?? this.defaultSource();
+    if (name && d && this.masks && src?.kind === 'crypto') {
+      const spec = { source: src, items: [name], colors: [], tolerance: 0, feather: 0, invert: false };
+      this.renderer.setMask('hover', this.masks.get(spec));
+    } else {
+      this.renderer.deleteTexture('hover');
+    }
+    for (const el of this.leftPanel.querySelectorAll('.item.hovered')) el.classList.remove('hovered');
+    if (name) this.leftPanel.querySelector(`.item[data-name="${CSS.escape(name)}"]`)?.classList.add('hovered');
+    this.needDraw = true;
+  }
+
+  private layerOf(name: string): Layer | undefined {
+    return this.history.state.layers.find((l) => l.mask.source?.kind === 'crypto' && l.mask.items.includes(name));
+  }
+
+  private showTip(e: MouseEvent, name: string | null) {
+    const tip = this.hoverTip;
+    if (!name) {
+      tip.hidden = true;
+      return;
+    }
+    const r = this.viewport.getBoundingClientRect();
+    const layer = this.layerOf(name);
+    const pinned = this.history.state.pins.includes(name);
+    tip.replaceChildren(
+      h('span', {}, name),
+      layer && layer.name !== name ? h('span', { class: 'sub' }, layer.name) : '',
+      h('span', { class: 'sub' }, pinned ? '' : t('pinHint')),
+    );
+    tip.hidden = false;
+    const x = e.clientX - r.left + 14;
+    const y = e.clientY - r.top + 16;
+    tip.style.left = `${Math.min(x, r.width - tip.offsetWidth - 6)}px`;
+    tip.style.top = `${Math.min(y, r.height - tip.offsetHeight - 6)}px`;
+  }
+
+  private togglePin(name: string) {
+    const pins = this.history.state.pins;
+    const i = pins.indexOf(name);
+    if (i >= 0) pins.splice(i, 1);
+    else pins.push(name);
+    if (!this.showPins) this.togglePins();
+    this.history.commit();
+    this.renderToolbar();
+    this.renderLeft();
+    this.needDraw = true;
+    this.scheduleBackup();
+  }
+
+  private togglePins() {
+    this.showPins = !this.showPins;
+    localStorage.setItem('rps.pins', this.showPins ? 'on' : 'off');
+    this.renderToolbar();
+    this.needDraw = true;
+  }
+
+  private toggleList() {
+    this.listCollapsed = !this.listCollapsed;
+    localStorage.setItem('rps.list', this.listCollapsed ? 'off' : 'on');
+    this.leftPanel.classList.toggle('collapsed', this.listCollapsed);
+    this.renderToolbar();
+  }
+
+  private pinEls = new Map<string, HTMLElement>();
+  private pinSig = '';
+
+  /** Places the marker buttons over the render; called after every draw. Elements are reused, only moved. */
+  private renderPins() {
+    const d = this.doc;
+    const c = this.cryptoSource();
+    const pins = this.history.state.pins;
+    if (!d || !c || !this.showPins || !pins.length || this.viewKey) {
+      if (this.pinLayer.childElementCount) this.pinLayer.replaceChildren();
+      this.pinEls.clear();
+      this.pinSig = '';
+      return;
+    }
+    const active = this.activeLayer();
+    const info = pins.map((name) => {
+      const layer = this.layerOf(name);
+      return { name, layer, label: layer?.name ?? name, color: layer?.adjust.replace ? layer.adjust.replaceColor : '', on: !!layer && active?.id === layer.id };
+    });
+    const sig = JSON.stringify(info.map((i) => [i.name, i.label, i.color, i.on]));
+    if (sig !== this.pinSig) {
+      this.pinSig = sig;
+      this.pinEls.clear();
+      for (const i of info) {
+        if (!this.anchors.has(i.name)) this.anchors.set(i.name, objectAnchor(c, i.name, d.width, d.height));
+        if (!this.anchors.get(i.name)) continue;
+        const name = i.name;
+        this.pinEls.set(
+          name,
+          h('button', {
+            class: `pin ${i.on ? 'active' : ''}`,
+            title: name,
+            onclick: () => {
+              this.scrollToSelected = true;
+              this.pickItem(name, 'new');
+            },
+            onmouseenter: () => this.setHover(name),
+            onmouseleave: () => this.setHover(null),
+            oncontextmenu: (e: MouseEvent) => {
+              e.preventDefault();
+              this.togglePin(name);
+            },
+          },
+          h('span', { class: 'dot', style: i.color ? `background:${i.color}` : '' }),
+          h('span', { class: 'txt' }, i.label)),
+        );
+      }
+      this.pinLayer.replaceChildren(...this.pinEls.values());
+    }
+    const dpr = this.canvas.width / (this.canvas.getBoundingClientRect().width || 1);
+    for (const [name, el] of this.pinEls) {
+      const a = this.anchors.get(name)!;
+      el.style.left = `${(this.view.panX + (a[0] + 0.5) * this.view.zoom) / dpr}px`;
+      el.style.top = `${(this.view.panY + (a[1] + 0.5) * this.view.zoom) / dpr}px`;
+    }
+  }
+
+  /** True when a new render file belongs to the scene that is open (RPS names it <scene>_<date>_<time>). */
+  private sameScene(fileName: string): boolean {
+    const d = this.doc;
+    if (!d) return false;
+    const base = (n: string) => n.replace(/\.[^.]+$/, '').replace(/_\d{8}_\d{6}$/, '').toLowerCase();
+    return base(fileName) === base(d.fileName);
+  }
+
+  /** Re-opens the newest render in the folder of the open one, keeping all edit layers. */
+  async refresh() {
+    const d = this.doc;
+    if (!desktop || !d?.filePath) return;
+    const dir = d.filePath.replace(/[\\/][^\\/]*$/, '');
+    const newest = await desktop.newestRender(dir);
+    const path = newest?.path ?? d.filePath;
+    try {
+      const buf = await desktop.readFile(path);
+      await this.openFile(new File([], path.split(/[\\/]/).pop() || path), { path, buffer: buf, keepEdits: true });
+    } catch (err) {
+      this.toast(`${t('errGeneric')}: ${(err as Error).message}`, 'error');
     }
   }
 
@@ -964,6 +1169,7 @@ export class App {
       if (ctrl && (e.code === 'KeyY' || (e.code === 'KeyZ' && e.shiftKey))) return e.preventDefault(), this.redo();
       if (ctrl && e.code === 'KeyS') return e.preventDefault(), this.saveProject();
       if (ctrl && e.code === 'KeyO') return e.preventDefault(), this.openDialog();
+      if (e.code === 'F5' || (ctrl && e.code === 'KeyR')) return e.preventDefault(), void this.refresh();
       if (typing || ctrl) return;
       if (e.code === 'Space') this.spaceDown = true;
       if (!this.doc) return;
@@ -974,6 +1180,8 @@ export class App {
         this.zoomAt(1 / this.view.zoom, cx, cy);
       }
       if (e.code === 'KeyB') this.toggleSplit();
+      if (e.code === 'KeyL') this.toggleList();
+      if (e.code === 'KeyP' && this.hoverName) this.togglePin(this.hoverName);
       if (e.code === 'KeyM') {
         this.showMask = !this.showMask;
         this.needDraw = true;
@@ -1067,14 +1275,25 @@ export class App {
     );
   }
 
-  async openFile(file: File, opts: { path?: string; buffer?: ArrayBuffer } = {}) {
-    if (this.isDirty() && !confirm(t('unsaved'))) return;
+  async openFile(file: File, opts: { path?: string; buffer?: ArrayBuffer; keepEdits?: boolean } = {}) {
+    if (opts.keepEdits && this.doc) {
+      this.pendingProject = JSON.parse(serializeProject(this.doc, this.history.state)) as ProjectFile;
+    } else if (this.isDirty() && !confirm(t('unsaved'))) return;
+    const keepPath = opts.keepEdits ? this.projectPath : undefined;
     const path = opts.path ?? pathOf(file);
     this.showProgress(`${t('loading')} ${file.name} (${formatSize(file.size)})`, 0);
     try {
       const doc = await this.decodeAny(file, opts.buffer, path, (f) => this.showProgress(`${t('loading')} ${file.name} (${formatSize(file.size)})`, f));
+      const pending = this.pendingProject;
       this.setDoc(doc);
+      if (opts.keepEdits && pending) {
+        if (pending.source.width === doc.width && pending.source.height === doc.height) {
+          this.projectPath = keepPath;
+          this.toast(t('refreshed', { f: doc.fileName }));
+        } else this.toast(t('sizeMismatch'), 'error');
+      }
     } catch (err) {
+      this.pendingProject = null;
       const code = (err as Error).message;
       const key = `err${code}`;
       this.toast(hasKey(key) ? t(key) : `${t('errGeneric')}: ${code}`, 'error');
@@ -1087,8 +1306,12 @@ export class App {
     if (doc.width > this.renderer.maxTextureSize || doc.height > this.renderer.maxTextureSize) {
       throw new Error(`image ${doc.width}×${doc.height} exceeds GPU limit ${this.renderer.maxTextureSize}`);
     }
+    const keepView = !!this.pendingProject && this.doc?.width === doc.width && this.doc?.height === doc.height;
     this.doc = doc;
     this.masks = new MaskCache(doc);
+    this.anchors.clear();
+    this.pinSig = '';
+    this.hoverName = null;
     this.uploadedMasks.clear();
     this.means.clear();
     this.viewKey = null;
@@ -1105,7 +1328,8 @@ export class App {
     this.savedRevision = this.history.revision;
     this.backupRevision = this.history.revision;
     this.overlay.hidden = true;
-    this.fit();
+    if (keepView) this.needDraw = true;
+    else this.fit();
     this.renderAll();
     this.needComposite = true;
     if (isLossy(doc.compression) && doc.crypto.length) this.toast(t('warnLossy', { c: doc.compression.replace('_COMPRESSION', '') }), 'error');
@@ -1176,7 +1400,7 @@ export class App {
         this.uploadRole(r);
       }
     }
-    const state = { ...initialState(), ...p.state, global: { ...defaultGlobal(), ...p.state.global } };
+    const state = { ...initialState(), ...p.state, pins: p.state.pins ?? [], global: { ...defaultGlobal(), ...p.state.global } };
     state.layers = state.layers.map((l) => ({ ...l, adjust: { ...defaultAdjust(), ...l.adjust } }));
     this.history.reset(state);
     this.invalidateMasks();

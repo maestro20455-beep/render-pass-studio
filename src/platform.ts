@@ -18,6 +18,7 @@ interface DesktopBridge {
   openBackupsFolder(): Promise<void>;
   getInitialFile(): Promise<string | null>;
   listRenderFiles(path: string): Promise<string[] | null>;
+  newestRender(dir: string): Promise<{ path: string; time: number } | null>;
   onOpenFile(cb: (path: string) => void): void;
   version: string;
 }
