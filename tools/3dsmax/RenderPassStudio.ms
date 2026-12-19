@@ -1,6 +1,6 @@
 ﻿/*
   Render Pass Studio — помощник для 3ds Max + Corona.
-  Версия 0.1 (первая, требует проверки на вашей версии 3ds Max и Corona).
+  Версия 0.2 (первая, требует проверки на вашей версии 3ds Max и Corona).
 
   Что делает:
     1. Добавляет в сцену нужные рендер-элементы Corona (если их ещё нет).
@@ -25,7 +25,7 @@ macroScript RenderPassStudio
   )
 )
 
-global RPS_VERSION = "0.1"
+global RPS_VERSION = "0.2"
 global RPS_log = ""
 global RPS_openDialog
 global RPS_dialog
@@ -187,23 +187,61 @@ fn RPS_defaultPath =
 fn RPS_diagnostics =
 (
   local ss = stringStream ""
-  format "Render Pass Studio %\n3ds Max: %\nРендер: %\n\n" RPS_VERSION ((maxVersion())[1]) (classOf renderers.current) to:ss
+  try (format "Render Pass Studio %\n" RPS_VERSION to:ss) catch ()
+  try (format "3ds Max: %\n" ((maxVersion())[1]) to:ss) catch (format "3ds Max: ? (%)\n" (getCurrentException()) to:ss)
+  try (format "Рендер: %\n\n" (classOf renderers.current) to:ss) catch (format "Рендер: ? (%)\n" (getCurrentException()) to:ss)
   format "--- Рендер-элементы сцены ---\n" to:ss
-  for el in RPS_elements() do
+  try
   (
-    format "% [%]\n" el.elementName (classOf el) to:ss
-    for p in (getPropNames el) do
+    local els = RPS_elements()
+    format "Всего: %\n" els.count to:ss
+    for el in els do
     (
-      local v = "?"
-      try (v = (getProperty el p) as string) catch ()
-      format "    % = %\n" p v to:ss
+      local nm = "?"
+      try (nm = el.elementName) catch ()
+      format "% [%]\n" nm (classOf el) to:ss
+      local props = #()
+      try (props = getPropNames el) catch ()
+      for p in props do
+      (
+        local v = "?"
+        try (v = (getProperty el p) as string) catch ()
+        format "    % = %\n" p v to:ss
+      )
     )
   )
+  catch (format "ОШИБКА при чтении элементов: %\n" (getCurrentException()) to:ss)
   format "\n--- Классы элементов Corona ---\n" to:ss
-  for c in RenderElement.classes where matchPattern (c as string) pattern:"C*_*" do format "%\n" c to:ss
-  format "\n--- Интерфейс OpenEXR ---\n%\n" (RPS_exrInterfaceText()) to:ss
+  try (for c in RenderElement.classes where matchPattern (c as string) pattern:"C*_*" do format "%\n" c to:ss)
+  catch (format "ОШИБКА: %\n" (getCurrentException()) to:ss)
+  format "\n--- Вывод рендера ---\n" to:ss
+  try (format "rendSaveFile = %\nrendOutputFilename = %\n" rendSaveFile rendOutputFilename to:ss) catch ()
+  format "\n--- Интерфейс OpenEXR ---\n" to:ss
+  try (format "%\n" (RPS_exrInterfaceText()) to:ss) catch (format "ОШИБКА: %\n" (getCurrentException()) to:ss)
   format "\n--- Журнал ---\n%\n" RPS_log to:ss
   ss as string
+)
+
+-- Сохраняет отчёт в текстовый файл и открывает его в Блокноте.
+fn RPS_saveReport txt =
+(
+  local dir = (getDir #temp) + "\\"
+  local path = dir + "RenderPassStudio_report.txt"
+  local f = undefined
+  try
+  (
+    f = openFile path mode:"wt" encoding:#utf8
+    if f == undefined then f = createFile path encoding:#utf8
+  )
+  catch (try (f = createFile path) catch ())
+  if f != undefined then
+  (
+    format "%" txt to:f
+    close f
+    try (ShellLaunch "notepad.exe" ("\"" + path + "\"")) catch ()
+  )
+  try (setClipboardText txt) catch ()
+  path
 )
 
 fn RPS_openDialog =
@@ -233,11 +271,11 @@ fn RPS_openDialog =
         messageBox "Текущий рендер не Corona. Выберите Corona в Render Setup и запустите снова." title:"Render Pass Studio"
         return false
       )
-      local wasOpen = renderSceneDialog.isOpen()
-      if wasOpen then renderSceneDialog.close()
-      RPS_addElements chkGeo.checked
-      RPS_setupOutput edtPath.text
-      if wasOpen then renderSceneDialog.open()
+      local wasOpen = false
+      try (wasOpen = renderSceneDialog.isOpen(); if wasOpen then renderSceneDialog.close()) catch ()
+      try (RPS_addElements chkGeo.checked) catch (RPS_say ("ОШИБКА при добавлении элементов: " + (getCurrentException())))
+      try (RPS_setupOutput edtPath.text) catch (RPS_say ("ОШИБКА при настройке EXR: " + (getCurrentException())))
+      try (if wasOpen then renderSceneDialog.open()) catch ()
       RPS_say "Готово. После рендера EXR сохранится автоматически."
       refreshLog()
       true
@@ -250,13 +288,22 @@ fn RPS_openDialog =
       if f != undefined then edtPath.text = f
     )
     on btnPrepare pressed do prepare()
-    on btnRender pressed do (if prepare() then max quick render)
+    on btnRender pressed do
+    (
+      if prepare() then
+      (
+        local ok = true
+        try (max quick render) catch (ok = false)
+        if not ok then try (render()) catch (RPS_say ("ОШИБКА запуска рендера: " + (getCurrentException())); refreshLog())
+      )
+    )
     on btnDiag pressed do
     (
-      local txt = RPS_diagnostics()
-      setClipboardText txt
+      local txt = ""
+      try (txt = RPS_diagnostics()) catch (txt = "ОШИБКА диагностики: " + (getCurrentException()))
       edtLog.text = txt
-      messageBox "Отчёт скопирован в буфер обмена. Вставьте его в чат (Ctrl+V)." title:"Render Pass Studio"
+      local path = RPS_saveReport txt
+      messageBox ("Отчёт сохранён и открыт в Блокноте:\n" + path + "\n\nПрикрепите этот файл в чат или скопируйте текст из Блокнота.") title:"Render Pass Studio"
     )
   )
   createDialog RPS_dialog
