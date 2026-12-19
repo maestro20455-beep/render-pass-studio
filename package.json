@@ -1,0 +1,59 @@
+{
+  "name": "render-pass-studio",
+  "productName": "Render Pass Studio",
+  "version": "0.1.0",
+  "description": "Правка рендеров 3ds Max + Corona по рендер-элементам",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
+    "electron": "npm run build && electron .",
+    "dist:win": "npm run build && electron-builder --win --publish never"
+  },
+  "build": {
+    "appId": "studio.renderpass.app",
+    "productName": "Render Pass Studio",
+    "files": [
+      "dist/**",
+      "electron/**",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "RenderPassStudio-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "RenderPassStudio-Portable-${version}.${ext}"
+    },
+    "fileAssociations": [
+      {
+        "ext": "rpsproj",
+        "name": "Render Pass Studio Project"
+      }
+    ]
+  },
+  "dependencies": {
+    "fflate": "^0.8.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  }
+}
