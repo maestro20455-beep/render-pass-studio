@@ -115,6 +115,16 @@ export class App {
     if (!desktop) return;
     const name = path.split(/[\\/]/).pop() || path;
     try {
+      const inFolder = await desktop.listRenderFiles(path);
+      if (inFolder) {
+        const files: File[] = [];
+        for (const p of inFolder) {
+          const buf = await desktop.readFile(p);
+          files.push(new File([buf], p.split(/[\\/]/).pop() || p));
+        }
+        await this.openFiles(files);
+        return;
+      }
       if (/\.rpsproj$/i.test(name)) {
         const buf = await desktop.readFile(path);
         await this.loadProject(parseProject(new TextDecoder().decode(buf)), path);

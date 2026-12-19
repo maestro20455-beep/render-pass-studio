@@ -2,6 +2,7 @@
 const { app, BrowserWindow, protocol, ipcMain, dialog, shell, net, Menu } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
 const { pathToFileURL } = require('node:url');
 
 const DIST = path.join(__dirname, '..', 'dist');
@@ -20,7 +21,16 @@ function safeName(s) {
 }
 
 let mainWindow = null;
-let initialFile = process.argv.slice(app.isPackaged ? 1 : 2).find((a) => /\.(rpsproj|exr|cxr)$/i.test(a)) || null;
+function isOpenable(a) {
+  if (/\.(rpsproj|exr|cxr)$/i.test(a)) return true;
+  try {
+    return path.isAbsolute(a) && fsSync.statSync(a).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+let initialFile = process.argv.slice(app.isPackaged ? 1 : 2).find(isOpenable) || null;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -62,7 +72,7 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', (_e, argv) => {
-    const file = argv.find((a) => /\.(rpsproj|exr|cxr)$/i.test(a));
+    const file = argv.slice(1).find(isOpenable);
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
@@ -149,6 +159,19 @@ ipcMain.handle('read-backup', async (_e, id) => {
 ipcMain.handle('open-backups-folder', async () => {
   await fs.mkdir(backupsDir(), { recursive: true });
   await shell.openPath(backupsDir());
+});
+
+// Render files in a folder (e.g. saved by the 3ds Max RPS button), or null if the path is not a folder.
+ipcMain.handle('list-render-files', async (_e, p) => {
+  let st;
+  try {
+    st = await fs.stat(p);
+  } catch {
+    return null;
+  }
+  if (!st.isDirectory()) return null;
+  const names = await fs.readdir(p);
+  return names.filter((n) => /\.(exr|cxr|png|jpe?g)$/i.test(n)).map((n) => path.join(p, n));
 });
 
 ipcMain.handle('get-initial-file', () => {

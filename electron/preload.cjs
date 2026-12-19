@@ -12,5 +12,6 @@ contextBridge.exposeInMainWorld('rps', {
   readBackup: (id) => ipcRenderer.invoke('read-backup', id),
   openBackupsFolder: () => ipcRenderer.invoke('open-backups-folder'),
   getInitialFile: () => ipcRenderer.invoke('get-initial-file'),
+  listRenderFiles: (p) => ipcRenderer.invoke('list-render-files', p),
   onOpenFile: (cb) => ipcRenderer.on('open-file', (_e, p) => cb(p)),
 });
