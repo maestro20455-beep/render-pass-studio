@@ -1,13 +1,13 @@
 ﻿/*
-  Render Pass Studio — кнопка для 3ds Max + Corona. Версия 0.4.
+  Render Pass Studio — кнопка для 3ds Max + Corona. Версия 0.5.
 
   Одна кнопка "RPS", два клика:
     1-й клик: добавляет в сцену нужные рендер-элементы Corona (если их нет).
     Рендерите как обычно.
-    2-й клик: сохраняет рендер со всеми элементами в папку
-              <папка сцены>\RenderPassStudio\<имя сцены>_<дата-время>\
-              и открывает её в Render Pass Studio (если программа установлена)
-              или в Проводнике.
+    2-й клик: сохраняет рендер со всеми элементами в один файл CXR
+              <папка сцены>\RenderPassStudio\<имя сцены>_<дата-время>.cxr
+              и открывает его в Render Pass Studio (если программа установлена)
+              или показывает в Проводнике.
 
   Shift + клик по кнопке — отчёт диагностики (откроется в Блокноте).
 
@@ -16,7 +16,7 @@
   категория "Render Pass Studio", перетащите "RPS" на панель инструментов.
 */
 
-global RPS_VERSION = "0.4"
+global RPS_VERSION = "0.5"
 global RPS_LOG = ""
 
 -- Нужные элементы. Имена не должны совпадать с именами функций: MAXScript не различает регистр.
@@ -122,28 +122,33 @@ fn RPS_findApp =
 
 fn RPS_saveRender =
 (
-  local folder = RPS_outputFolder()
+  local folder = if maxFilePath != "" then maxFilePath + "RenderPassStudio\\" else (getDir #renderoutput) + "\\RenderPassStudio\\"
   makeDir folder all:true
   local base = if maxFileName != "" then getFilenameFile maxFileName else "render"
-  local target = folder + base + ".exr"
-  -- Настройки EXR для сохранения: сжатие ZIP, строками.
-  try (fopenexr.SetCompression 3) catch ()
-  try (fopenexr.SetSaveScanline true) catch ()
-  try (fopenexr.SetSaveRegion false) catch ()
-  local res = undefined
-  try (res = CoronaRenderer.CoronaFp.saveAllElements target) catch (RPS_say ("Ошибка saveAllElements: " + (getCurrentException())))
-  local files = getFiles (folder + "*.exr")
-  RPS_say ("saveAllElements -> " + (res as string) + ", файлов: " + (files.count as string))
-  if files.count == 0 then
+  local target = folder + base + "_" + (RPS_timestamp()) + ".cxr"
+  -- Основной способ: один файл CXR со всеми элементами, денойзом и LightMix.
+  try (CoronaRenderer.CoronaFp.dumpVfb target) catch (RPS_say ("Ошибка dumpVfb: " + (getCurrentException())))
+  local opened = target
+  if not (doesFileExist target) then
   (
-    try (DOSCommand ("rmdir \"" + folder + "\"")) catch ()
-    messageBox "Не удалось сохранить: сначала отрендерите сцену (окно рендера Corona должно содержать готовый рендер)." title:"Render Pass Studio"
-    return undefined
+    -- Запасной способ: все элементы отдельными EXR в папку (программа соберёт их сама).
+    RPS_say "CXR не сохранился, пробую saveAllElements"
+    local sub = folder + base + "_" + (RPS_timestamp()) + "\\"
+    makeDir sub all:true
+    try (fopenexr.SetCompression 3) catch ()
+    try (CoronaRenderer.CoronaFp.saveAllElements (sub + base + ".exr")) catch (RPS_say ("Ошибка saveAllElements: " + (getCurrentException())))
+    if (getFiles (sub + "*.exr")).count == 0 then
+    (
+      messageBox "Не удалось сохранить: сначала отрендерите сцену (в окне рендера Corona должен быть готовый рендер)." title:"Render Pass Studio"
+      return undefined
+    )
+    opened = trimRight sub "\\"
   )
+  RPS_say ("Сохранено: " + opened)
   local app = RPS_findApp()
-  if app != undefined then ShellLaunch app ("\"" + (trimRight folder "\\") + "\"")
-  else ShellLaunch "explorer.exe" ("\"" + folder + "\"")
-  folder
+  if app != undefined then ShellLaunch app ("\"" + opened + "\"")
+  else ShellLaunch "explorer.exe" ("/select,\"" + opened + "\"")
+  opened
 )
 
 fn RPS_report =

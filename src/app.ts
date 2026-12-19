@@ -1006,7 +1006,7 @@ export class App {
   // ---- loading ------------------------------------------------------------
 
   async openDialog() {
-    const files = await pickFiles('.exr,.cxr,.png,.jpg,.jpeg');
+    const files = await pickFiles('.cxr,.exr,.png,.jpg,.jpeg');
     if (files.length) await this.openFiles(files);
   }
 
@@ -1112,7 +1112,7 @@ export class App {
   }
 
   private addPassDialog() {
-    void pickFile('.png,.jpg,.jpeg,.exr').then((f) => f && this.addPassFile(f));
+    void pickFile('.cxr,.exr,.png,.jpg,.jpeg').then((f) => f && this.addPassFile(f));
   }
 
   private async addPassFile(file: File) {
@@ -1120,7 +1120,7 @@ export class App {
     if (!d) return;
     try {
       let layer;
-      if (/\.exr$/i.test(file.name)) {
+      if (/\.(exr|cxr)$/i.test(file.name)) {
         const img = await decodeInWorker(file, undefined, () => {});
         const sub = buildDoc(img, file.name, file.size);
         if (sub.width !== d.width || sub.height !== d.height) throw new Error(t('passSizeMismatch'));
