@@ -20,7 +20,7 @@ function safeName(s) {
 }
 
 let mainWindow = null;
-let initialFile = process.argv.slice(app.isPackaged ? 1 : 2).find((a) => /\.(rpsproj|exr)$/i.test(a)) || null;
+let initialFile = process.argv.slice(app.isPackaged ? 1 : 2).find((a) => /\.(rpsproj|exr|cxr)$/i.test(a)) || null;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -62,7 +62,7 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', (_e, argv) => {
-    const file = argv.find((a) => /\.(rpsproj|exr)$/i.test(a));
+    const file = argv.find((a) => /\.(rpsproj|exr|cxr)$/i.test(a));
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();

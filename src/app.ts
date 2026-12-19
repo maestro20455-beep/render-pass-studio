@@ -994,7 +994,7 @@ export class App {
   // ---- loading ------------------------------------------------------------
 
   async openDialog() {
-    const f = await pickFile('.exr,.png,.jpg,.jpeg');
+    const f = await pickFile('.exr,.cxr,.png,.jpg,.jpeg');
     if (f) await this.openFile(f);
   }
 
@@ -1011,7 +1011,7 @@ export class App {
     this.showProgress(`${t('loading')} ${file.name} (${formatSize(file.size)})`, 0);
     try {
       let doc: Doc;
-      if (/\.exr$/i.test(file.name)) {
+      if (/\.(exr|cxr)$/i.test(file.name)) {
         const img = await decodeInWorker(file, opts.buffer, (f) => this.showProgress(`${t('loading')} ${file.name} (${formatSize(file.size)})`, f));
         doc = buildDoc(img, file.name, file.size, path);
       } else {
