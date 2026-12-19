@@ -1,6 +1,6 @@
 ﻿/*
   Render Pass Studio — помощник для 3ds Max + Corona.
-  Версия 0.2 (первая, требует проверки на вашей версии 3ds Max и Corona).
+  Версия 0.3 (первая, требует проверки на вашей версии 3ds Max и Corona).
 
   Что делает:
     1. Добавляет в сцену нужные рендер-элементы Corona (если их ещё нет).
@@ -25,7 +25,7 @@ macroScript RenderPassStudio
   )
 )
 
-global RPS_VERSION = "0.2"
+global RPS_VERSION = "0.3"
 global RPS_log = ""
 global RPS_openDialog
 global RPS_dialog
@@ -216,6 +216,9 @@ fn RPS_diagnostics =
   catch (format "ОШИБКА: %\n" (getCurrentException()) to:ss)
   format "\n--- Вывод рендера ---\n" to:ss
   try (format "rendSaveFile = %\nrendOutputFilename = %\n" rendSaveFile rendOutputFilename to:ss) catch ()
+  format "\n--- Интерфейсы Corona ---\n" to:ss
+  try (showInterface CoronaRenderer.CoronaFp to:ss) catch (format "CoronaRenderer.CoronaFp: %\n" (getCurrentException()) to:ss)
+  try (for i in (getInterfaces renderers.current) do (format "\n== %\n" i to:ss; showInterface i to:ss)) catch (format "getInterfaces: %\n" (getCurrentException()) to:ss)
   format "\n--- Интерфейс OpenEXR ---\n" to:ss
   try (format "%\n" (RPS_exrInterfaceText()) to:ss) catch (format "ОШИБКА: %\n" (getCurrentException()) to:ss)
   format "\n--- Журнал ---\n%\n" RPS_log to:ss
