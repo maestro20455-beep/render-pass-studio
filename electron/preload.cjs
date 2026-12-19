@@ -14,5 +14,8 @@ contextBridge.exposeInMainWorld('rps', {
   getInitialFile: () => ipcRenderer.invoke('get-initial-file'),
   listRenderFiles: (p) => ipcRenderer.invoke('list-render-files', p),
   newestRender: (dir) => ipcRenderer.invoke('newest-render', dir),
+  checkUpdate: () => ipcRenderer.invoke('update-check'),
+  installUpdate: (url, name) => ipcRenderer.invoke('update-install', url, name),
+  onUpdateProgress: (cb) => ipcRenderer.on('update-progress', (_e, f) => cb(f)),
   onOpenFile: (cb) => ipcRenderer.on('open-file', (_e, p) => cb(p)),
 });

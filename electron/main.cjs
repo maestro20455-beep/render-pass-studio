@@ -1,5 +1,6 @@
 // Electron main process: window, app:// protocol for the built UI, file dialogs and backups.
 const { app, BrowserWindow, protocol, ipcMain, dialog, shell, net, Menu } = require('electron');
+const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
@@ -191,6 +192,76 @@ ipcMain.handle('newest-render', async (_e, dir) => {
     } catch {}
   }
   return best;
+});
+
+// ---- in-app updater: the newest build is the rolling GitHub release "dev-latest" ----
+const REPO = 'maestro20455-beep/render-pass-studio';
+const isPortable = () => !!process.env.PORTABLE_EXECUTABLE_FILE;
+
+function buildSha() {
+  try {
+    return require('./build-info.json').sha || 'dev';
+  } catch {
+    return 'dev';
+  }
+}
+
+ipcMain.handle('update-check', async () => {
+  const current = buildSha();
+  if (!app.isPackaged || current === 'dev') return { ok: false, reason: 'dev', current };
+  try {
+    const r = await net.fetch(`https://api.github.com/repos/${REPO}/releases/tags/dev-latest`, {
+      headers: { 'User-Agent': 'RenderPassStudio', Accept: 'application/vnd.github+json' },
+    });
+    if (r.status === 404) return { ok: false, reason: 'notfound', current };
+    if (!r.ok) return { ok: false, reason: `http${r.status}`, current };
+    const rel = await r.json();
+    const m = /build:([0-9a-f]{7,40})/.exec(rel.body || '');
+    const latest = m ? m[1] : '';
+    const asset = (rel.assets || []).find((a) => (isPortable() ? /Portable/i.test(a.name) : /Setup/i.test(a.name)));
+    if (!latest || !asset) return { ok: false, reason: 'noasset', current };
+    return {
+      ok: true,
+      current: current.slice(0, 7),
+      latest: latest.slice(0, 7),
+      newer: latest !== current,
+      asset: { name: asset.name, url: asset.browser_download_url, size: asset.size },
+    };
+  } catch (err) {
+    return { ok: false, reason: 'network', current, message: String(err && err.message) };
+  }
+});
+
+ipcMain.handle('update-install', async (_e, url, name) => {
+  if (!String(url).startsWith(`https://github.com/${REPO}/releases/download/`) || !/^RenderPassStudio-(Setup|Portable)-[\w.-]+\.exe$/.test(String(name))) {
+    throw new Error('BAD_UPDATE');
+  }
+  const portable = isPortable();
+  const dir = portable ? app.getPath('downloads') : path.join(app.getPath('temp'), 'rps-update');
+  await fs.mkdir(dir, { recursive: true });
+  const file = path.join(dir, name);
+  const res = await net.fetch(url);
+  if (!res.ok || !res.body) throw new Error(`DOWNLOAD_${res.status}`);
+  const total = Number(res.headers.get('content-length')) || 0;
+  let got = 0;
+  const out = fsSync.createWriteStream(file);
+  const reader = res.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    got += value.length;
+    if (!out.write(value)) await new Promise((ok) => out.once('drain', ok));
+    if (mainWindow && total) mainWindow.webContents.send('update-progress', got / total);
+  }
+  await new Promise((ok, fail) => out.end((e) => (e ? fail(e) : ok())));
+  if (portable) {
+    spawn(file, [], { detached: true, stdio: 'ignore' }).unref();
+  } else {
+    // wait for this app to exit, install silently over the old version, start the new one
+    const cmd = `timeout /t 2 /nobreak >nul & start /wait "" "${file}" /S & start "" "${app.getPath('exe')}"`;
+    spawn('cmd.exe', ['/d', '/s', '/c', cmd], { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true }).unref();
+  }
+  setTimeout(() => app.quit(), 300);
 });
 
 ipcMain.handle('get-initial-file', () => {

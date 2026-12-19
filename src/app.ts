@@ -75,6 +75,8 @@ export class App {
   private showPins = localStorage.getItem('rps.pins') !== 'off';
   private listCollapsed = localStorage.getItem('rps.list') !== 'on';
   private scrollToSelected = false;
+  private update: { latest: string; name: string; url: string; size: number } | null = null;
+  private buildSha = '';
   private pickerOpen = (JSON.parse(localStorage.getItem('rps.picker') || '{}') as { open?: boolean }).open ?? false;
   private pickerTab: PickerTab = (JSON.parse(localStorage.getItem('rps.picker') || '{}') as { tab?: PickerTab }).tab ?? 'square';
 
@@ -114,6 +116,7 @@ export class App {
     (window as unknown as { rpsApp: App }).rpsApp = this;
     if (desktop) {
       desktop.onOpenFile((p) => void this.openPath(p));
+      void this.checkUpdate(false);
       void desktop.getInitialFile().then((p) => {
         if (p) void this.openPath(p);
       });
@@ -197,6 +200,12 @@ export class App {
       this.btn(t('listToggle'), () => this.toggleList(), { active: !this.listCollapsed, title: t('listToggleTip') }),
       this.btn(t('pinsToggle'), () => this.togglePins(), { active: this.showPins, disabled: !hasDoc, title: t('pinsToggleTip') }),
       h('span', { class: 'grow' }),
+      desktop
+        ? this.btn(this.update ? t('updateAvail') : t('updateCheck'), () => void this.updateClick(), {
+            active: !!this.update,
+            title: this.buildSha ? `${t('build')}: ${this.buildSha}` : '',
+          })
+        : '',
       h('span', { class: 'label' }, t('mode') + ':'),
       this.btn(t('simple'), () => this.setMode(true), { active: this.simple }),
       this.btn(t('advanced'), () => this.setMode(false), { active: !this.simple }),
@@ -1111,6 +1120,38 @@ export class App {
     const y = e.clientY - r.top + 16;
     tip.style.left = `${Math.min(x, r.width - tip.offsetWidth - 6)}px`;
     tip.style.top = `${Math.min(y, r.height - tip.offsetHeight - 6)}px`;
+  }
+
+  /** Looks for a newer build of the program; quiet on start, with messages when asked. */
+  private async checkUpdate(verbose: boolean) {
+    if (!desktop) return;
+    const r = await desktop.checkUpdate();
+    if (r.current) this.buildSha = r.current.slice(0, 7);
+    if (r.ok && r.newer && r.asset) {
+      this.update = { latest: r.latest!, name: r.asset.name, url: r.asset.url, size: r.asset.size };
+      if (!verbose) this.toast(t('updateFound'));
+    } else {
+      this.update = null;
+      if (verbose) this.toast(r.ok ? t('updateNone') : r.reason === 'dev' ? t('updateDev') : t('updateNoAccess'), r.ok ? 'info' : 'error');
+    }
+    this.renderToolbar();
+  }
+
+  private async updateClick() {
+    if (!desktop) return;
+    const u = this.update;
+    if (!u) return void (await this.checkUpdate(true));
+    if (!confirm(t('updateConfirm', { v: u.latest }))) return;
+    this.backupNow();
+    desktop.onUpdateProgress((f) => this.showProgress(`${t('updateDownloading')} ${formatSize(u.size)}`, f));
+    this.showProgress(`${t('updateDownloading')} ${formatSize(u.size)}`, 0);
+    try {
+      await desktop.installUpdate(u.url, u.name);
+    } catch (err) {
+      this.overlay.hidden = !!this.doc;
+      if (!this.doc) this.renderAll();
+      this.toast(`${t('updateFailed')}: ${(err as Error).message}`, 'error');
+    }
   }
 
   private copyText(text: string) {

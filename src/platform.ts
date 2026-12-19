@@ -20,7 +20,19 @@ interface DesktopBridge {
   listRenderFiles(path: string): Promise<string[] | null>;
   newestRender(dir: string): Promise<{ path: string; time: number } | null>;
   onOpenFile(cb: (path: string) => void): void;
+  checkUpdate(): Promise<UpdateInfo>;
+  installUpdate(url: string, name: string): Promise<void>;
+  onUpdateProgress(cb: (fraction: number) => void): void;
   version: string;
+}
+
+export interface UpdateInfo {
+  ok: boolean;
+  reason?: string;
+  current?: string;
+  latest?: string;
+  newer?: boolean;
+  asset?: { name: string; url: string; size: number };
 }
 
 declare global {
