@@ -73,7 +73,7 @@ export class App {
   private pinLayer!: HTMLElement;
   private anchors = new Map<string, [number, number] | null>();
   private showPins = localStorage.getItem('rps.pins') !== 'off';
-  private listCollapsed = localStorage.getItem('rps.list') === 'off';
+  private listCollapsed = localStorage.getItem('rps.list') !== 'on';
   private scrollToSelected = false;
 
   private root: HTMLElement;
