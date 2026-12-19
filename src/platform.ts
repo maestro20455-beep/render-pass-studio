@@ -48,6 +48,44 @@ export function pickFile(accept: string): Promise<File | null> {
   });
 }
 
+export function pickFiles(accept: string): Promise<File[]> {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = accept;
+    input.multiple = true;
+    input.onchange = () => resolve(input.files ? [...input.files] : []);
+    input.addEventListener('cancel', () => resolve([]));
+    input.click();
+  });
+}
+
+/** Collects files from a drop, including the contents of dropped folders (one level of subfolders deep). */
+export async function filesFromDrop(dt: DataTransfer): Promise<File[]> {
+  const out: File[] = [];
+  const entries = [...dt.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean) as FileSystemEntry[];
+  if (!entries.length) return [...dt.files];
+  const readFile = (e: FileSystemFileEntry) => new Promise<File>((res, rej) => e.file(res, rej));
+  const readDir = (d: FileSystemDirectoryEntry) =>
+    new Promise<FileSystemEntry[]>((res) => {
+      const reader = d.createReader();
+      const all: FileSystemEntry[] = [];
+      const next = () =>
+        reader.readEntries((batch) => {
+          if (!batch.length) return res(all);
+          all.push(...batch);
+          next();
+        }, () => res(all));
+      next();
+    });
+  const walk = async (e: FileSystemEntry, depth: number) => {
+    if (e.isFile) out.push(await readFile(e as FileSystemFileEntry));
+    else if (e.isDirectory && depth < 2) for (const c of await readDir(e as FileSystemDirectoryEntry)) await walk(c, depth + 1);
+  };
+  for (const e of entries) await walk(e, 0);
+  return out;
+}
+
 /** Saves data; on desktop shows a save dialog, in the browser downloads. Returns the path or name, or null. */
 export async function saveAs(
   defaultName: string,

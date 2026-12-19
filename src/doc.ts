@@ -111,7 +111,7 @@ function parseCrypto(img: ExrImage, layers: PassLayer[]): { crypto: CryptoLayer[
   return { crypto, used };
 }
 
-function guessRoles(layers: PassLayer[]): Record<Role, string | null> {
+export function guessRoles(layers: PassLayer[]): Record<Role, string | null> {
   const find = (...tests: ((n: string) => boolean)[]) => {
     for (const test of tests) {
       const l = layers.find((x) => test(x.name.toLowerCase()));

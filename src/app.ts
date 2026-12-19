@@ -5,7 +5,8 @@ import { Renderer, LayerUniforms, DisplayOptions } from './gl';
 import { getLang, hasKey, Key, setLang, t } from './i18n';
 import { cryptoById, cryptoNameAt, MaskCache, maskedMean } from './masks';
 import { RAL } from './palettes';
-import { desktop, listBackups, pathOf, pickFile, readBackup, saveAs, writeBackup } from './platform';
+import { desktop, filesFromDrop, listBackups, pathOf, pickFile, pickFiles, readBackup, saveAs, writeBackup } from './platform';
+import { assemble } from './assemble';
 import { parseProject, projectKey, ProjectFile, serializeProject } from './project';
 import { Adjust, createLayer, defaultAdjust, defaultGlobal, History, initialState, Layer, MaskSource } from './state';
 
@@ -983,19 +984,70 @@ export class App {
     window.addEventListener('dragover', stop);
     window.addEventListener('drop', (e) => {
       stop(e);
-      const f = e.dataTransfer?.files?.[0];
-      if (!f) return;
-      if (/\.(rpsproj|json)$/i.test(f.name)) void this.openProjectFile(f);
-      else if (this.doc && /\.(png|jpe?g|exr)$/i.test(f.name) && !/\.exr$/i.test(f.name)) void this.addPassFile(f);
-      else void this.openFile(f);
+      if (!e.dataTransfer) return;
+      void filesFromDrop(e.dataTransfer).then((files) => {
+        const proj = files.find((f) => /\.(rpsproj|json)$/i.test(f.name));
+        if (proj) return void this.openProjectFile(proj);
+        void this.openFiles(files);
+      });
     });
   }
 
   // ---- loading ------------------------------------------------------------
 
   async openDialog() {
-    const f = await pickFile('.exr,.cxr,.png,.jpg,.jpeg');
-    if (f) await this.openFile(f);
+    const files = await pickFiles('.exr,.cxr,.png,.jpg,.jpeg');
+    if (files.length) await this.openFiles(files);
+  }
+
+  /** Opens one render or several files of one render (one file per render element) as a single document. */
+  async openFiles(all: File[]) {
+    const files = all.filter((f) => /\.(exr|cxr|png|jpe?g)$/i.test(f.name));
+    if (!files.length) return;
+    if (files.length === 1) return this.openFile(files[0]);
+    if (this.isDirty() && !confirm(t('unsaved'))) return;
+    const total = files.reduce((a, f) => a + f.size, 0);
+    let done = 0;
+    try {
+      const parts = [];
+      for (const f of files) {
+        const label = `${t('loading')} ${f.name} (${parts.length + 1}/${files.length})`;
+        this.showProgress(label, done / total);
+        parts.push({ fileName: f.name, doc: await this.decodeAny(f, undefined, pathOf(f), (x) => this.showProgress(label, (done + x * f.size) / total)) });
+        done += f.size;
+      }
+      const { doc, skipped } = assemble(parts);
+      this.history.reset(initialState());
+      this.savedRevision = this.history.revision;
+      this.setDoc(doc);
+      this.toast(t('assembled', { n: String(files.length - skipped.length) }));
+      if (skipped.length) this.toast(`${t('passSizeMismatch')}: ${skipped.join(', ')}`, 'error');
+    } catch (err) {
+      const code = (err as Error).message;
+      const key = `err${code}`;
+      this.toast(hasKey(key) ? t(key) : `${t('errGeneric')}: ${code}`, 'error');
+      this.overlay.hidden = !!this.doc;
+      if (!this.doc) this.renderAll();
+    }
+  }
+
+  private async decodeAny(file: File, buffer: ArrayBuffer | undefined, path: string | undefined, onProgress: (f: number) => void): Promise<Doc> {
+    if (/\.(exr|cxr)$/i.test(file.name)) {
+      const img = await decodeInWorker(file, buffer, onProgress);
+      return buildDoc(img, file.name, file.size, path);
+    }
+    const { rgba, width, height } = await decodeImage(file);
+    return {
+      fileName: file.name,
+      filePath: path,
+      fileSize: file.size,
+      width,
+      height,
+      compression: file.type.replace('image/', '').toUpperCase() || 'IMAGE',
+      layers: [imageToLayer('', rgba, width * height, !/id|mask|wire/i.test(file.name))],
+      crypto: [],
+      roles: { beauty: '', albedo: null, lighting: null, reflect: null, mtlid: null, wire: null },
+    };
   }
 
   private showProgress(text: string, frac: number | null) {
@@ -1010,24 +1062,7 @@ export class App {
     const path = opts.path ?? pathOf(file);
     this.showProgress(`${t('loading')} ${file.name} (${formatSize(file.size)})`, 0);
     try {
-      let doc: Doc;
-      if (/\.(exr|cxr)$/i.test(file.name)) {
-        const img = await decodeInWorker(file, opts.buffer, (f) => this.showProgress(`${t('loading')} ${file.name} (${formatSize(file.size)})`, f));
-        doc = buildDoc(img, file.name, file.size, path);
-      } else {
-        const { rgba, width, height } = await decodeImage(file);
-        doc = {
-          fileName: file.name,
-          filePath: path,
-          fileSize: file.size,
-          width,
-          height,
-          compression: file.type.replace('image/', '').toUpperCase() || 'IMAGE',
-          layers: [imageToLayer('', rgba, width * height, true)],
-          crypto: [],
-          roles: { beauty: '', albedo: null, lighting: null, reflect: null, mtlid: null, wire: null },
-        };
-      }
+      const doc = await this.decodeAny(file, opts.buffer, path, (f) => this.showProgress(`${t('loading')} ${file.name} (${formatSize(file.size)})`, f));
       this.setDoc(doc);
     } catch (err) {
       const code = (err as Error).message;

@@ -15,7 +15,7 @@ const dict = {
   advanced: ['Расширенный', 'Advanced'],
   mode: ['Режим', 'Mode'],
   language: ['Язык', 'Language'],
-  dropHint: ['Перетащите сюда многослойный EXR из Corona или нажмите «Открыть EXR»', 'Drop a multilayer Corona EXR here or click “Open EXR”'],
+  dropHint: ['Перетащите сюда EXR из Corona — один многослойный файл, несколько файлов после Save All или целую папку. Или нажмите «Открыть EXR».', 'Drop Corona EXR here: one multilayer file, several files from Save All or a whole folder. Or click “Open EXR”.'],
   loading: ['Загрузка', 'Loading'],
   passes: ['Пассы', 'Passes'],
   objects: ['Объекты', 'Objects'],
@@ -98,6 +98,7 @@ const dict = {
   shortcuts: ['Горячие клавиши', 'Shortcuts'],
   layerProps: ['Настройки слоя', 'Layer settings'],
   pickColor: ['Выбрать цвет', 'Pick color'],
+  assembled: ['Собрано файлов в один рендер: {n}', 'Files combined into one render: {n}'],
 } satisfies Record<string, [string, string]>;
 
 export type Key = keyof typeof dict;
