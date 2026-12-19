@@ -1,13 +1,13 @@
 // Application controller and UI.
 import { buildDoc, Doc, getLayer, imageToLayer, isLossy, layerLabel, layerToRGBA16, Role, ROLES, sampleLayer } from './doc';
 import type { ExrImage } from './exr/reader';
-import { Renderer, LayerUniforms, DisplayOptions } from './gl';
+import { Renderer, LayerUniforms, DisplayOptions, PassUniforms } from './gl';
 import { getLang, hasKey, Key, setLang, t } from './i18n';
 import { cryptoById, cryptoNameAt, MaskCache, maskedMean, objectAnchor } from './masks';
-import { RAL } from './palettes';
+import { createColorPicker, PickerTab } from './colorpicker';
 import { desktop, filesFromDrop, listBackups, pathOf, pickFile, pickFiles, readBackup, saveAs, writeBackup } from './platform';
 import { assemble } from './assemble';
-import { aoLayer, componentLayer, COMPONENTS } from './passes';
+import { aoLayer, componentLayer, COMPONENTS, LAYER_COMPONENTS, Component } from './passes';
 import { parseProject, projectKey, ProjectFile, serializeProject } from './project';
 import { Adjust, createLayer, defaultAdjust, defaultGlobal, History, initialState, Layer, MaskSource } from './state';
 
@@ -75,6 +75,8 @@ export class App {
   private showPins = localStorage.getItem('rps.pins') !== 'off';
   private listCollapsed = localStorage.getItem('rps.list') !== 'on';
   private scrollToSelected = false;
+  private pickerOpen = (JSON.parse(localStorage.getItem('rps.picker') || '{}') as { open?: boolean }).open ?? false;
+  private pickerTab: PickerTab = (JSON.parse(localStorage.getItem('rps.picker') || '{}') as { tab?: PickerTab }).tab ?? 'square';
 
   private root: HTMLElement;
   private canvas!: HTMLCanvasElement;
@@ -518,37 +520,30 @@ export class App {
     sec.append(this.slider(t('brightness'), a.brightness, -200, 200, 1, 0, (v) => (a.brightness = v), 'adv'));
     sec.append(this.slider(t('contrast'), a.contrast, -100, 100, 1, 0, (v) => (a.contrast = v), 'adv'));
 
-    // replace color
-    const colorInput = h('input', {
-      type: 'color',
-      value: a.replaceColor,
-      oninput: (e: Event) => {
-        a.replaceColor = (e.target as HTMLInputElement).value;
-        a.replace = true;
-        replaceBox.checked = true;
-        this.needComposite = true;
-      },
-      onchange: () => this.changed(false),
-    });
+    // replace color: picker only (square, wheel, sliders)
     const replaceLabel = this.check(t('replaceColor'), a.replace, (v) => (a.replace = v), { rerender: false });
     const replaceBox = replaceLabel.querySelector('input')!;
-    const swatches = h(
-      'div',
-      { class: 'swatches' },
-      ...RAL.map((s) =>
-        h('button', {
-          class: 'swatch-btn',
-          style: `background:${s.hex}`,
-          title: `${s.code} — ${s.name[getLang() === 'ru' ? 0 : 1]}`,
-          onclick: () => {
-            a.replaceColor = s.hex;
-            a.replace = true;
-            this.changed(true);
-          },
-        }),
-      ),
+    sec.append(
+      h('div', { class: 'row' }, replaceLabel),
+      createColorPicker({
+        value: a.replaceColor,
+        open: this.pickerOpen,
+        tab: this.pickerTab,
+        onInput: (hex) => {
+          a.replaceColor = hex;
+          a.replace = true;
+          replaceBox.checked = true;
+          this.needComposite = true;
+        },
+        onCommit: () => this.changed(false),
+        onUi: (open, tab) => {
+          this.pickerOpen = open;
+          this.pickerTab = tab;
+          localStorage.setItem('rps.picker', JSON.stringify({ open, tab }));
+        },
+        onCopy: (hex) => this.copyText(hex),
+      }),
     );
-    sec.append(h('div', { class: 'row' }, replaceLabel, colorInput), swatches);
     sec.append(this.slider(t('keepTexture'), a.keepTexture, 0, 100, 1, 70, (v) => (a.keepTexture = v)));
 
     // colorize
@@ -562,6 +557,15 @@ export class App {
       sec.append(this.slider(t('reflections') + ', %', a.reflections, 0, 300, 1, 100, (v) => (a.reflections = v)));
     }
     sec.append(this.slider(t('opacity') + ', %', a.opacity, 0, 100, 1, 100, (v) => (a.opacity = v)));
+
+    // render elements inside this layer only
+    const lc = LAYER_COMPONENTS.filter((c) => componentLayer(d, c));
+    if (lc.length || aoLayer(d)) {
+      a.passGain ??= {};
+      sec.append(h('div', { class: 'subhead' }, t('layerPasses')));
+      for (const c of lc) sec.append(this.slider(t(`cmp_${c}` as Key) + ', %', a.passGain[c] ?? 100, 0, 300, 1, 100, (v) => (a.passGain[c] = v)));
+      if (aoLayer(d)) sec.append(this.slider(t('cmp_ao'), a.ao ?? 0, 0, 100, 1, 0, (v) => (a.ao = v)));
+    }
     sec.append(
       this.btn(t('reset'), () => {
         const keep = a.physical;
@@ -750,6 +754,7 @@ export class App {
     if (!d || !this.masks) return;
     const st = this.history.state;
     const physicalOk = this.hasPhysical();
+    this.syncPassTextures();
     const uniforms: LayerUniforms[] = [];
     for (const l of st.layers) {
       const specKey = JSON.stringify(l.mask);
@@ -761,32 +766,45 @@ export class App {
       if (!l.visible) continue;
       uniforms.push(this.layerUniforms(l, physicalOk));
     }
-    this.renderer.runComposite(uniforms, physicalOk, !!getLayer(d, d.roles.reflect), this.passUniforms());
+    this.renderer.runComposite(uniforms, physicalOk, !!getLayer(d, d.roles.reflect), this.passUniforms(st.global.passGain, st.global.ao));
     this.needDraw = true;
   }
 
-  /** Uploads the render elements whose strength was changed and returns their gains. */
-  private passUniforms() {
+  /** Keeps GPU copies of exactly the render elements that some layer or the whole picture needs. */
+  private syncPassTextures() {
     const d = this.doc!;
-    const g = this.history.state.global;
+    const st = this.history.state;
+    const needC = new Set<Component>();
+    let needAO = false;
+    const scan = (gain: Record<string, number> | undefined, ao: number | undefined) => {
+      for (const c of COMPONENTS) if ((gain?.[c] ?? 100) !== 100) needC.add(c);
+      if ((ao ?? 0) > 0) needAO = true;
+    };
+    scan(st.global.passGain, st.global.ao);
+    for (const l of st.layers) if (l.visible) scan(l.adjust.passGain, l.adjust.ao);
+    for (const c of COMPONENTS) {
+      const key = 'cmp:' + c;
+      const name = needC.has(c) ? componentLayer(d, c) : null;
+      if (name) {
+        if (!this.renderer.hasTexture(key)) this.renderer.setPass(key, layerToRGBA16(getLayer(d, name)!, d.width * d.height));
+      } else this.renderer.deleteTexture(key);
+    }
+    const ao = needAO ? aoLayer(d) : null;
+    if (ao) {
+      if (!this.renderer.hasTexture('cmp:ao')) this.renderer.setPass('cmp:ao', layerToRGBA16(getLayer(d, ao)!, d.width * d.height));
+    } else this.renderer.deleteTexture('cmp:ao');
+  }
+
+  private passUniforms(gain: Record<string, number> | undefined, ao: number | undefined): PassUniforms {
     const keys: (string | null)[] = [];
     const gains: number[] = [];
     for (const c of COMPONENTS) {
-      const gain = (g.passGain?.[c] ?? 100) / 100 - 1;
-      const name = gain !== 0 ? componentLayer(d, c) : null;
       const key = 'cmp:' + c;
-      if (name && !this.renderer.hasTexture(key)) this.renderer.setPass(key, layerToRGBA16(getLayer(d, name)!, d.width * d.height));
-      if (!name) this.renderer.deleteTexture(key);
-      keys.push(name ? key : null);
-      gains.push(gain);
+      const g = (gain?.[c] ?? 100) / 100 - 1;
+      keys.push(this.renderer.hasTexture(key) ? key : null);
+      gains.push(g);
     }
-    let aoKey: string | null = null;
-    const ao = aoLayer(d);
-    if (ao && g.ao > 0) {
-      aoKey = 'cmp:ao';
-      if (!this.renderer.hasTexture(aoKey)) this.renderer.setPass(aoKey, layerToRGBA16(getLayer(d, ao)!, d.width * d.height));
-    } else this.renderer.deleteTexture('cmp:ao');
-    return { keys, gains, aoKey, ao: (g.ao ?? 0) / 100 };
+    return { keys, gains, aoKey: this.renderer.hasTexture('cmp:ao') ? 'cmp:ao' : null, ao: (ao ?? 0) / 100 };
   }
 
   private passProps() {
@@ -838,6 +856,7 @@ export class App {
       reflections: a.reflections / 100,
       opacity: a.opacity / 100,
       meanEnc,
+      passes: this.passUniforms(a.passGain, a.ao),
     };
   }
 
@@ -1029,7 +1048,7 @@ export class App {
     if (!d || !p) return;
     const [x, y] = p;
     const active = this.activeLayer();
-    const mode = e.shiftKey ? 'add' : e.altKey ? 'remove' : 'new';
+    const mode = e.shiftKey || e.ctrlKey || e.metaKey ? 'add' : e.altKey ? 'remove' : 'new';
     const src = (mode !== 'new' ? active?.mask.source : null) ?? active?.mask.source ?? this.defaultSource();
     if (!src) return;
     if (src.kind === 'crypto') {
@@ -1094,6 +1113,21 @@ export class App {
     tip.style.top = `${Math.min(y, r.height - tip.offsetHeight - 6)}px`;
   }
 
+  private copyText(text: string) {
+    const done = () => this.toast(t('cpCopied', { c: text }));
+    const fallback = () => {
+      const ta = h('textarea', { style: 'position:fixed;left:-999px' });
+      ta.value = text;
+      document.body.append(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      done();
+    };
+    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(done, fallback);
+    else fallback();
+  }
+
   private togglePin(name: string) {
     const pins = this.history.state.pins;
     const i = pins.indexOf(name);
@@ -1153,9 +1187,9 @@ export class App {
           h('button', {
             class: `pin ${i.on ? 'active' : ''}`,
             title: name,
-            onclick: () => {
+            onclick: (e: MouseEvent) => {
               this.scrollToSelected = true;
-              this.pickItem(name, 'new');
+              this.pickItem(name, e.ctrlKey || e.metaKey || e.shiftKey ? 'toggle' : e.altKey ? 'remove' : 'new');
             },
             onmouseenter: () => this.setHover(name),
             onmouseleave: () => this.setHover(null),

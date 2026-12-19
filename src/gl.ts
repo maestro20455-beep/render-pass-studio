@@ -45,16 +45,18 @@ vec3 hsl2rgb(vec3 hsl) {
 const PASSES_FS = `#version 300 es
 precision highp float;
 out vec4 o;
-uniform sampler2D uIn, uP0, uP1, uP2, uP3, uP4, uP5, uP6, uP7, uAO;
-uniform float uG0, uG1, uG2, uG3, uG4, uG5, uG6, uG7, uAOk;
+uniform sampler2D uIn, uP0, uP1, uP2, uP3, uP4, uP5, uP6, uP7, uAO, uMask;
+uniform float uG0, uG1, uG2, uG3, uG4, uG5, uG6, uG7, uAOk, uOpacity;
+uniform bool uUseMask;
 ${COMMON}
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
   vec4 b = texelFetch(uIn, p, 0);
-  vec3 c = b.rgb;
-  c += uG0 * texelFetch(uP0, p, 0).rgb + uG1 * texelFetch(uP1, p, 0).rgb + uG2 * texelFetch(uP2, p, 0).rgb + uG3 * texelFetch(uP3, p, 0).rgb;
-  c += uG4 * texelFetch(uP4, p, 0).rgb + uG5 * texelFetch(uP5, p, 0).rgb + uG6 * texelFetch(uP6, p, 0).rgb + uG7 * texelFetch(uP7, p, 0).rgb;
-  if (uAOk > 0.0) c *= mix(1.0, clamp(lum(texelFetch(uAO, p, 0).rgb), 0.0, 1.0), uAOk);
+  float m = uUseMask ? texelFetch(uMask, p, 0).r * uOpacity : 1.0;
+  vec3 add = uG0 * texelFetch(uP0, p, 0).rgb + uG1 * texelFetch(uP1, p, 0).rgb + uG2 * texelFetch(uP2, p, 0).rgb + uG3 * texelFetch(uP3, p, 0).rgb;
+  add += uG4 * texelFetch(uP4, p, 0).rgb + uG5 * texelFetch(uP5, p, 0).rgb + uG6 * texelFetch(uP6, p, 0).rgb + uG7 * texelFetch(uP7, p, 0).rgb;
+  vec3 c = b.rgb + m * add;
+  if (uAOk > 0.0) c *= mix(1.0, clamp(lum(texelFetch(uAO, p, 0).rgb), 0.0, 1.0), uAOk * m);
   o = vec4(max(c, vec3(0.0)), b.a);
 }`;
 
@@ -179,6 +181,7 @@ export interface LayerUniforms {
   reflections: number;
   opacity: number;
   meanEnc: [number, number, number];
+  passes?: PassUniforms | null;
 }
 
 export interface DisplayOptions {
@@ -346,6 +349,39 @@ export class Renderer {
     gl.bindTexture(gl.TEXTURE_2D, tex ?? fallback);
   }
 
+  private passesActive(p: PassUniforms | null | undefined): boolean {
+    if (!p) return false;
+    const comp = p.gains.some((g, i) => g !== 0 && !!p.keys[i] && this.textures.has(p.keys[i]!));
+    return comp || (p.ao > 0 && !!p.aoKey && this.textures.has(p.aoKey));
+  }
+
+  /** One pass of render-element strength: whole picture (mask null) or inside a layer mask. */
+  private runPassStep(src: WebGLTexture, dst: { tex: WebGLTexture; fbo: WebGLFramebuffer }, passes: PassUniforms, mask: WebGLTexture | null, opacity: number) {
+    const gl = this.gl;
+    const q = this.passes;
+    gl.useProgram(q.prog);
+    gl.bindVertexArray(this.vao);
+    gl.viewport(0, 0, this.width, this.height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
+    gl.uniform1i(q.loc.uIn, 0);
+    this.bind(0, src, this.black);
+    for (let i = 0; i < 8; i++) {
+      const tex = passes.keys[i] ? this.textures.get(passes.keys[i]!) : undefined;
+      gl.uniform1i(q.loc[`uP${i}`], i + 1);
+      this.bind(i + 1, tex, this.black);
+      gl.uniform1f(q.loc[`uG${i}`], tex ? passes.gains[i] ?? 0 : 0);
+    }
+    const ao = passes.aoKey ? this.textures.get(passes.aoKey) : undefined;
+    gl.uniform1i(q.loc.uAO, 9);
+    this.bind(9, ao, this.black);
+    gl.uniform1f(q.loc.uAOk, ao ? passes.ao : 0);
+    gl.uniform1i(q.loc.uMask, 10);
+    this.bind(10, mask ?? undefined, this.emptyMask);
+    gl.uniform1i(q.loc.uUseMask, mask ? 1 : 0);
+    gl.uniform1f(q.loc.uOpacity, opacity);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
   /** Runs all layers over the beauty pass. Returns false when there is no beauty. */
   runComposite(layers: LayerUniforms[], hasAlbedoLight: boolean, hasReflect: boolean, passes: PassUniforms | null = null): boolean {
     const gl = this.gl;
@@ -353,28 +389,11 @@ export class Renderer {
     if (!beauty) return false;
     let src: WebGLTexture = beauty;
     let idx = 0;
-    const usePasses = !!passes && (passes.gains.some((g, i) => g !== 0 && passes.keys[i] && this.textures.has(passes.keys[i]!)) || (passes.ao > 0 && !!passes.aoKey && this.textures.has(passes.aoKey)));
+    const usePasses = this.passesActive(passes);
     if (usePasses) {
-      const q = this.passes;
-      gl.useProgram(q.prog);
-      gl.bindVertexArray(this.vao);
-      gl.viewport(0, 0, this.width, this.height);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.ping[0].fbo);
-      gl.uniform1i(q.loc.uIn, 0);
-      this.bind(0, beauty, this.black);
-      for (let i = 0; i < 8; i++) {
-        const tex = passes!.keys[i] ? this.textures.get(passes!.keys[i]!) : undefined;
-        gl.uniform1i(q.loc[`uP${i}`], i + 1);
-        this.bind(i + 1, tex, this.black);
-        gl.uniform1f(q.loc[`uG${i}`], tex ? passes!.gains[i] ?? 0 : 0);
-      }
-      const ao = passes!.aoKey ? this.textures.get(passes!.aoKey) : undefined;
-      gl.uniform1i(q.loc.uAO, 9);
-      this.bind(9, ao, this.black);
-      gl.uniform1f(q.loc.uAOk, ao ? passes!.ao : 0);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      src = this.ping[0].tex;
-      idx = 1;
+      this.runPassStep(src, this.ping[idx], passes!, null, 1);
+      src = this.ping[idx].tex;
+      idx = 1 - idx;
     }
     const p = this.composite;
     gl.useProgram(p.prog);
@@ -417,6 +436,15 @@ export class Renderer {
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       src = dst.tex;
       idx = 1 - idx;
+      if (l.passes && this.passesActive(l.passes)) {
+        this.runPassStep(src, this.ping[idx], l.passes, this.textures.get(l.maskKey)!, l.opacity);
+        src = this.ping[idx].tex;
+        idx = 1 - idx;
+        gl.useProgram(p.prog);
+        this.bind(2, this.textures.get('albedo'), this.black);
+        this.bind(3, this.textures.get('lighting'), this.black);
+        this.bind(4, this.textures.get('reflect'), this.black);
+      }
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.resultIndex = 1 - idx;

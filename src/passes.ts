@@ -45,3 +45,6 @@ function isEmpty(doc: Doc, name: string): boolean {
   }
   return m.get(name)!;
 }
+
+/** Components that are always listed for a layer (Reflect has its own slider in the layer). */
+export const LAYER_COMPONENTS: Component[] = ['direct', 'indirect', 'refract', 'translucency', 'emission', 'volumetrics', 'caustics'];

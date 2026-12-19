@@ -30,6 +30,10 @@ export interface Adjust {
   keepTexture: number; // 0..100
   reflections: number; // 0..200 (%)
   opacity: number; // 0..100
+  /** Strength of light components inside this layer's mask, % (100 = as rendered). */
+  passGain: Record<string, number>;
+  /** AO / dirt strength inside the mask, 0..100 */
+  ao: number;
 }
 
 export interface Layer {
@@ -75,6 +79,8 @@ export function defaultAdjust(): Adjust {
     keepTexture: 70,
     reflections: 100,
     opacity: 100,
+    passGain: {},
+    ao: 0,
   };
 }
 
