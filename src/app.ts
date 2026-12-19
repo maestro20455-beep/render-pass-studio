@@ -600,7 +600,12 @@ export class App {
       },
     });
     viewSel.append(h('option', { value: '' }, t('viewResult')));
-    for (const l of d.layers) viewSel.append(h('option', { value: `pass:${l.name}`, selected: this.viewKey === `pass:${l.name}` }, layerLabel(l.name)));
+    // where a denoised version of an element exists, list only that one
+    const names = new Set(d.layers.map((l) => l.name.toLowerCase()));
+    for (const l of d.layers) {
+      if (names.has('denoised' + l.name.toLowerCase())) continue;
+      viewSel.append(h('option', { value: `pass:${l.name}`, selected: this.viewKey === `pass:${l.name}` }, layerLabel(l.name)));
+    }
     for (const c of d.crypto) viewSel.append(h('option', { value: `crypto:${c.name}`, selected: this.viewKey === `crypto:${c.name}` }, `${t('cryptoView')}: ${c.name}`));
     sec.append(h('label', { class: 'row adv' }, h('span', {}, t('view')), viewSel));
     return sec;
