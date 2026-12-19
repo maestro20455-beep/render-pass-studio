@@ -101,6 +101,29 @@ export class App {
       if (this.isDirty()) e.preventDefault();
     });
     (window as unknown as { rpsApp: App }).rpsApp = this;
+    if (desktop) {
+      desktop.onOpenFile((p) => void this.openPath(p));
+      void desktop.getInitialFile().then((p) => {
+        if (p) void this.openPath(p);
+      });
+    }
+  }
+
+  /** Opens an EXR or project by path (desktop only: file association, second instance). */
+  async openPath(path: string) {
+    if (!desktop) return;
+    const name = path.split(/[\\/]/).pop() || path;
+    try {
+      if (/\.rpsproj$/i.test(name)) {
+        const buf = await desktop.readFile(path);
+        await this.loadProject(parseProject(new TextDecoder().decode(buf)), path);
+      } else {
+        const buf = await desktop.readFile(path);
+        await this.openFile(new File([], name), { path, buffer: buf });
+      }
+    } catch (err) {
+      this.toast(`${t('errGeneric')}: ${(err as Error).message}`, 'error');
+    }
   }
 
   // ---- shell ------------------------------------------------------------
