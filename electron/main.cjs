@@ -87,7 +87,13 @@ if (!gotLock) {
       const { pathname } = new URL(req.url);
       const file = path.normalize(path.join(DIST, decodeURIComponent(pathname)));
       if (!file.startsWith(DIST)) return new Response('forbidden', { status: 403 });
-      return net.fetch(pathToFileURL(file).toString());
+      return net.fetch(pathToFileURL(file).toString()).then((r) => {
+        // cross-origin isolation enables SharedArrayBuffer: the EXR is decoded by several workers at once
+        const headers = new Headers(r.headers);
+        headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+        headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
+        return new Response(r.body, { status: r.status, headers });
+      });
     });
     createWindow();
   });

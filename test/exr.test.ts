@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { readExr } from '../src/exr/reader';
+import { readExr, mergeBands } from '../src/exr/reader';
 import { fromHalfFloat } from '../src/exr/half.js';
 
 const dir = join(__dirname, 'fixtures');
@@ -74,4 +74,21 @@ describe('channel filter', () => {
     expect(part.channels.length).toBe(full.channels.length - part.skipped!.length);
     for (const c of part.channels) expect(Buffer.from(c.data.buffer).equals(Buffer.from(full.channels.find((f) => f.name === c.name)!.data.buffer))).toBe(true);
   });
+});
+
+describe('band decoding', () => {
+  for (const name of ['scene_zip.exr', 'scene_piz.exr', 'scene_tiled.exr', 'scene_none.exr', 'scene_dwab.exr']) {
+    it(`bands of ${name} merge into the same image`, () => {
+      const b = readFileSync(join(dir, name));
+      const buf = () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+      const full = readExr(buf());
+      const bands = [0, 1, 2].map((i) => readExr(buf(), undefined, undefined, { index: i, count: 3 }));
+      const merged = mergeBands(bands);
+      expect(merged.channels.length).toBe(full.channels.length);
+      for (const c of full.channels) {
+        const m = merged.channels.find((x) => x.name === c.name)!;
+        expect(Buffer.from(m.data.buffer).equals(Buffer.from(c.data.buffer))).toBe(true);
+      }
+    });
+  }
 });

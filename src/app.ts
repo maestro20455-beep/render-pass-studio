@@ -1,6 +1,6 @@
 // Application controller and UI.
 import { buildDoc, Doc, getLayer, imageToLayer, isLossy, layerLabel, layerToRGBA16, Role, ROLES, sampleLayer } from './doc';
-import type { ExrImage } from './exr/reader';
+import { mergeBands, type ExrImage } from './exr/reader';
 import type { LoadMode } from './exr/wanted';
 import { Renderer, LayerUniforms, DisplayOptions, PassUniforms } from './gl';
 import { getLang, hasKey, Key, setLang, t } from './i18n';
@@ -1712,6 +1712,14 @@ export class App {
 // ---- helpers ----------------------------------------------------------------
 
 function decodeInWorker(file: File, buffer: ArrayBuffer | undefined, onProgress: (f: number) => void, mode: LoadMode = 'default'): Promise<ExrImage> {
+  const cores = navigator.hardwareConcurrency || 2;
+  const size = buffer?.byteLength ?? file.size;
+  // Several workers decode different bands of the image at once; needs SharedArrayBuffer (cross-origin isolation)
+  if (self.crossOriginIsolated && cores >= 4 && size > 8e6) return decodeParallel(file, buffer, onProgress, mode, Math.min(8, cores - 1));
+  return runWorker({ file, buffer, mode }, onProgress, buffer ? [buffer] : []);
+}
+
+function runWorker(msg: Record<string, unknown>, onProgress: (f: number) => void, transfer: Transferable[]): Promise<ExrImage> {
   return new Promise((resolve, reject) => {
     const w = new Worker(new URL('./exr/worker.ts', import.meta.url), { type: 'module' });
     w.onmessage = (e) => {
@@ -1729,9 +1737,22 @@ function decodeInWorker(file: File, buffer: ArrayBuffer | undefined, onProgress:
       w.terminate();
       reject(new Error(e.message));
     };
-    if (buffer) w.postMessage({ buffer, mode }, [buffer]);
-    else w.postMessage({ file, mode });
+    w.postMessage(msg, transfer);
   });
+}
+
+async function decodeParallel(file: File, buffer: ArrayBuffer | undefined, onProgress: (f: number) => void, mode: LoadMode, n: number): Promise<ExrImage> {
+  const src = buffer ?? (await file.arrayBuffer());
+  const shared = new SharedArrayBuffer(src.byteLength);
+  new Uint8Array(shared).set(new Uint8Array(src));
+  const progress = new Array<number>(n).fill(0);
+  const jobs = progress.map((_, i) =>
+    runWorker({ buffer: shared, mode, band: { index: i, count: n } }, (f) => {
+      progress[i] = f;
+      onProgress(progress.reduce((a, b) => a + b, 0) / n);
+    }, []),
+  );
+  return mergeBands(await Promise.all(jobs));
 }
 
 async function decodeImage(file: File): Promise<{ rgba: Uint8ClampedArray; width: number; height: number }> {

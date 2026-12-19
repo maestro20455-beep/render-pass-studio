@@ -21,6 +21,8 @@ export interface ExrImage {
   compression: string;
   /** Names of channels that were present in the file but not decoded (when a filter was given). */
   skipped?: string[];
+  /** Set when only a horizontal band of the image was decoded (rows y0..y1); channel data then covers that band only. */
+  band?: { y0: number; y1: number };
 }
 
 /** Returns false for channels that should not be decoded (saves time after decompression and memory). */
@@ -54,9 +56,12 @@ const BLOCK_HEIGHT: Record<string, number> = {
 
 export class ExrError extends Error {}
 
-export function readExr(buffer: ArrayBuffer, onProgress?: (fraction: number) => void, filter?: ChannelFilter): ExrImage {
-  const view = new DataView(buffer);
-  const bytes = new Uint8Array(buffer);
+const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
+
+/** Decodes the file, or only one of `count` horizontal bands of it (for parallel decoding). */
+export function readExr(buffer: ArrayBuffer | SharedArrayBuffer, onProgress?: (fraction: number) => void, filter?: ChannelFilter, band?: { index: number; count: number }): ExrImage {
+  const view = new DataView(buffer as ArrayBuffer);
+  const bytes = new Uint8Array(buffer as ArrayBuffer);
   if (buffer.byteLength < 8 || view.getUint32(0, true) !== 20000630) {
     throw new ExrError('NOT_EXR');
   }
@@ -118,10 +123,24 @@ export function readExr(buffer: ArrayBuffer, onProgress?: (fraction: number) => 
     partTables.push(table);
   }
 
+  // Band boundaries must be multiples of every block height so that no block straddles two bands.
+  let align = 1;
+  for (const h of headers) {
+    const bh = h.tiles || singleTile ? h.tiles.ySize : BLOCK_HEIGHT[h.compression] ?? 1;
+    align = (align * bh) / gcd(align, bh);
+  }
+  let y0 = 0;
+  let y1 = height;
+  if (band) {
+    const rows = Math.ceil(Math.ceil(height / align) / band.count) * align;
+    y0 = Math.min(height, band.index * rows);
+    y1 = Math.min(height, y0 + rows);
+  }
+  const bandH = y1 - y0;
   const channels: ExrChannel[] = [];
   const skipped: string[] = [];
   const mergedHeader: Record<string, unknown> = { ...first };
-  const totalChunks = partTables.reduce((a, t) => a + t.length, 0);
+  const totalChunks = Math.max(1, Math.ceil(partTables.reduce((a, t) => a + t.length, 0) / (band?.count ?? 1)));
   let doneChunks = 0;
 
   headers.forEach((h, partIndex) => {
@@ -140,7 +159,7 @@ export function readExr(buffer: ArrayBuffer, onProgress?: (fraction: number) => 
     // Planes for this part, placed into the first part's data window.
     const partName: string | undefined = h.name;
     const planes = rawChannels.map((ch) => {
-      const n = width * height;
+      const n = width * bandH;
       const type = TYPE_NAMES[ch.pixelType];
       let name = ch.name;
       if (multiPart && partName && partIndex > 0 && !name.includes('.')) name = `${partName}.${name}`;
@@ -193,6 +212,10 @@ export function readExr(buffer: ArrayBuffer, onProgress?: (fraction: number) => 
         startY = view.getInt32(o, true) - dw.yMin;
         o += 4;
       }
+      if (band) {
+        const top = startY + dw.yMin - dw0.yMin;
+        if (top < y0 || top >= y1) continue;
+      }
       const size = view.getUint32(o, true);
       o += 4;
       const columns = Math.min(blockW, pw - startX);
@@ -215,10 +238,10 @@ export function readExr(buffer: ArrayBuffer, onProgress?: (fraction: number) => 
       const dstX = startX + dw.xMin - dw0.xMin;
       let lineOffset = 0;
       for (let ly = 0; ly < lines; ly++) {
-        const y = startY + ly + dw.yMin - dw0.yMin;
+        const y = startY + ly + dw.yMin - dw0.yMin - y0;
         for (const p of planes) {
           const n = columns * p.bytes;
-          if (p.data && y >= 0 && y < height && dstX >= 0 && dstX + columns <= width) {
+          if (p.data && y >= 0 && y < bandH && dstX >= 0 && dstX + columns <= width) {
             const dst = new Uint8Array(p.data.buffer, (y * width + dstX) * p.bytes, n);
             dst.set(src.subarray(lineOffset, lineOffset + n));
           }
@@ -232,5 +255,26 @@ export function readExr(buffer: ArrayBuffer, onProgress?: (fraction: number) => 
   });
 
   onProgress?.(1);
-  return { width, height, channels, header: mergedHeader, compression: first.compression, skipped: filter ? skipped : undefined };
+  return { width, height, channels, header: mergedHeader, compression: first.compression, skipped: filter ? skipped : undefined, band: band ? { y0, y1 } : undefined };
+}
+
+/** Joins images decoded as bands (see readExr) into one full image. */
+export function mergeBands(parts: ExrImage[]): ExrImage {
+  const first = parts[0];
+  const { width, height } = first;
+  const withData = parts.filter((p) => p.channels.length);
+  const channels: ExrChannel[] = [];
+  const ref = withData[0];
+  if (ref) {
+    for (const c of ref.channels) {
+      const Ctor = c.type === 'half' ? Uint16Array : c.type === 'float' ? Float32Array : Uint32Array;
+      const data = new Ctor(width * height);
+      for (const p of withData) {
+        const src = p.channels.find((x) => x.name === c.name);
+        if (src) data.set(src.data as never, p.band!.y0 * width);
+      }
+      channels.push({ name: c.name, type: c.type, data });
+    }
+  }
+  return { width, height, channels, header: first.header, compression: first.compression, skipped: first.skipped };
 }
