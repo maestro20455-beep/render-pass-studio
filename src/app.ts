@@ -1,0 +1,1302 @@
+// Application controller and UI.
+import { buildDoc, Doc, getLayer, imageToLayer, isLossy, layerLabel, layerToRGBA16, Role, ROLES, sampleLayer } from './doc';
+import type { ExrImage } from './exr/reader';
+import { Renderer, LayerUniforms, DisplayOptions } from './gl';
+import { getLang, hasKey, Key, setLang, t } from './i18n';
+import { cryptoById, cryptoNameAt, MaskCache, maskedMean } from './masks';
+import { RAL } from './palettes';
+import { desktop, listBackups, pathOf, pickFile, readBackup, saveAs, writeBackup } from './platform';
+import { parseProject, projectKey, ProjectFile, serializeProject } from './project';
+import { Adjust, createLayer, defaultAdjust, defaultGlobal, History, initialState, Layer, MaskSource } from './state';
+
+type Child = Node | string | null | undefined | false;
+
+function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, unknown> = {},
+  ...children: Child[]
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v as EventListener);
+    else if (k === 'class') el.className = String(v);
+    else if (k === 'style') el.setAttribute('style', String(v));
+    else if (k in el && typeof v !== 'string') (el as unknown as Record<string, unknown>)[k] = v;
+    else el.setAttribute(k, v === true ? '' : String(v));
+  }
+  for (const c of children) if (c !== null && c !== undefined && c !== false) el.append(c);
+  return el;
+}
+
+const srgbToLin = (c: number) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+const linToSrgb = (c: number) => (c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(Math.max(c, 0), 1 / 2.4) - 0.055);
+
+function hexToRgb(hex: string): [number, number, number] {
+  const n = parseInt(hex.slice(1), 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+function formatSize(bytes: number) {
+  if (bytes > 1 << 30) return (bytes / (1 << 30)).toFixed(1) + ' GB';
+  if (bytes > 1 << 20) return (bytes / (1 << 20)).toFixed(0) + ' MB';
+  return (bytes / 1024).toFixed(0) + ' KB';
+}
+
+const BACKUP_INTERVAL = 30_000;
+
+export class App {
+  private doc: Doc | null = null;
+  private renderer!: Renderer;
+  private history = new History();
+  private masks: MaskCache | null = null;
+  private uploadedMasks = new Map<string, string>();
+  private means = new Map<string, [number, number, number]>();
+  private view = { zoom: 1, panX: 0, panY: 0 };
+  private split: number | null = null; // fraction of canvas width
+  private showMask = false;
+  private viewKey: string | null = null;
+  private simple = localStorage.getItem('rps.mode') !== 'advanced';
+  private projectPath: string | undefined;
+  private savedRevision = 0;
+  private backupRevision = 0;
+  private lastBackupTime = 0;
+  private backupTimer: number | undefined;
+  private pendingProject: ProjectFile | null = null;
+  private needComposite = false;
+  private needDraw = false;
+  private objectFilter = '';
+
+  private root: HTMLElement;
+  private canvas!: HTMLCanvasElement;
+  private viewport!: HTMLElement;
+  private leftPanel!: HTMLElement;
+  private rightPanel!: HTMLElement;
+  private toolbar!: HTMLElement;
+  private status!: HTMLElement;
+  private overlay!: HTMLElement;
+
+  constructor(root: HTMLElement) {
+    this.root = root;
+    this.buildShell();
+    try {
+      this.renderer = new Renderer(this.canvas);
+    } catch {
+      this.overlay.textContent = t('webglError');
+      this.overlay.hidden = false;
+      return;
+    }
+    this.bindViewport();
+    this.bindKeys();
+    new ResizeObserver(() => this.resizeCanvas()).observe(this.viewport);
+    this.renderAll();
+    const loop = () => {
+      if (this.needComposite) this.composite();
+      if (this.needDraw) this.draw();
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+    window.addEventListener('beforeunload', (e) => {
+      this.backupNow();
+      if (this.isDirty()) e.preventDefault();
+    });
+    (window as unknown as { rpsApp: App }).rpsApp = this;
+  }
+
+  // ---- shell ------------------------------------------------------------
+
+  private buildShell() {
+    this.toolbar = h('header', { class: 'toolbar' });
+    this.leftPanel = h('aside', { class: 'panel left' });
+    this.rightPanel = h('aside', { class: 'panel right' });
+    this.canvas = h('canvas', { class: 'view' });
+    this.overlay = h('div', { class: 'overlay', hidden: true });
+    this.status = h('footer', { class: 'status' });
+    this.viewport = h('section', { class: 'viewport' }, this.canvas, this.overlay);
+    this.root.append(this.toolbar, h('main', { class: 'main' }, this.leftPanel, this.viewport, this.rightPanel), this.status);
+  }
+
+  private renderAll() {
+    this.renderToolbar();
+    this.renderLeft();
+    this.renderRight();
+    this.root.classList.toggle('simple', this.simple);
+    if (!this.doc) {
+      this.overlay.hidden = false;
+      this.overlay.replaceChildren(h('div', { class: 'drop-hint' }, t('dropHint')));
+    }
+    this.setStatus('');
+  }
+
+  private btn(label: string, onclick: () => void, opts: { title?: string; active?: boolean; disabled?: boolean; cls?: string } = {}) {
+    return h('button', { class: `btn ${opts.cls ?? ''} ${opts.active ? 'active' : ''}`, title: opts.title, disabled: opts.disabled, onclick }, label);
+  }
+
+  private renderToolbar() {
+    const hasDoc = !!this.doc;
+    this.toolbar.replaceChildren(
+      h('div', { class: 'brand' }, t('appName')),
+      this.btn(t('open'), () => this.openDialog(), { title: 'Ctrl+O' }),
+      this.btn(t('openProject'), () => this.openProjectDialog()),
+      this.btn(t('saveProject'), () => this.saveProject(), { disabled: !hasDoc, title: 'Ctrl+S' }),
+      this.btn(t('export'), () => this.exportDialog(), { disabled: !hasDoc }),
+      this.btn(t('backups'), () => this.backupsDialog()),
+      h('span', { class: 'sep' }),
+      this.btn('↶', () => this.undo(), { title: `${t('undo')} (Ctrl+Z)`, disabled: !this.history.canUndo }),
+      this.btn('↷', () => this.redo(), { title: `${t('redo')} (Ctrl+Y)`, disabled: !this.history.canRedo }),
+      this.btn(t('beforeAfter'), () => this.toggleSplit(), { active: this.split !== null, disabled: !hasDoc, title: 'B' }),
+      h('span', { class: 'grow' }),
+      h('span', { class: 'label' }, t('mode') + ':'),
+      this.btn(t('simple'), () => this.setMode(true), { active: this.simple }),
+      this.btn(t('advanced'), () => this.setMode(false), { active: !this.simple }),
+      h('span', { class: 'sep' }),
+      this.btn('RU', () => this.setLanguage('ru'), { active: getLang() === 'ru' }),
+      this.btn('EN', () => this.setLanguage('en'), { active: getLang() === 'en' }),
+    );
+  }
+
+  private setMode(simple: boolean) {
+    this.simple = simple;
+    localStorage.setItem('rps.mode', simple ? 'simple' : 'advanced');
+    this.renderAll();
+  }
+
+  private setLanguage(l: 'ru' | 'en') {
+    setLang(l);
+    document.documentElement.lang = l;
+    this.renderAll();
+  }
+
+  private setStatus(extra: string) {
+    const d = this.doc;
+    const parts: string[] = [];
+    if (d) parts.push(`${d.fileName} — ${d.width}×${d.height} — ${d.compression.replace('_COMPRESSION', '')} — ${Math.round(this.view.zoom * 100)}%`);
+    if (extra) parts.push(extra);
+    this.status.replaceChildren(h('span', {}, parts.join('   ·   ')), h('span', { class: 'hint' }, d ? t('hintClick') : ''));
+  }
+
+  toast(msg: string, kind: 'info' | 'error' = 'info') {
+    const el = h('div', { class: `toast ${kind}` }, msg);
+    document.body.append(el);
+    setTimeout(() => el.classList.add('hide'), kind === 'error' ? 6000 : 2500);
+    setTimeout(() => el.remove(), kind === 'error' ? 6600 : 3100);
+  }
+
+  private modal(title: string, body: Node, buttons: { label: string; onclick: () => void; primary?: boolean }[] = []) {
+    const close = () => back.remove();
+    const back = h(
+      'div',
+      { class: 'modal-back', onclick: (e: Event) => e.target === back && close() },
+      h(
+        'div',
+        { class: 'modal' },
+        h('h2', {}, title),
+        body,
+        h(
+          'div',
+          { class: 'modal-buttons' },
+          ...buttons.map((b) => h('button', { class: `btn ${b.primary ? 'primary' : ''}`, onclick: () => (close(), b.onclick()) }, b.label)),
+          h('button', { class: 'btn', onclick: close }, t('close')),
+        ),
+      ),
+    );
+    document.body.append(back);
+    return close;
+  }
+
+  // ---- left panel: passes and objects -----------------------------------
+
+  private renderLeft() {
+    const d = this.doc;
+    if (!d) {
+      this.leftPanel.replaceChildren();
+      return;
+    }
+    const passes = h('div', { class: 'section adv' }, h('h3', {}, t('passes')));
+    for (const role of ROLES) {
+      const sel = h('select', {
+        onchange: (e: Event) => {
+          const v = (e.target as HTMLSelectElement).value;
+          d.roles[role] = v === '\u0000' ? null : v;
+          this.uploadRole(role);
+          this.invalidateMasks();
+          this.renderAll();
+        },
+      });
+      sel.append(h('option', { value: '\u0000' }, t('none')));
+      for (const l of d.layers) {
+        sel.append(h('option', { value: l.name, selected: d.roles[role] === l.name }, layerLabel(l.name)));
+      }
+      passes.append(h('label', { class: 'row' }, h('span', {}, t(`role_${role}` as Key)), sel));
+    }
+    passes.append(this.btn(t('addPass'), () => this.addPassDialog(), { cls: 'wide' }));
+
+    const objects = h('div', { class: 'section objects' }, h('h3', {}, t('objects')));
+    const layer = this.activeLayer();
+    const src = layer?.mask.source ?? this.defaultSource();
+    if (src?.kind === 'crypto') {
+      const c = cryptoById(d, src.layer);
+      const search = h('input', {
+        type: 'search',
+        placeholder: t('search'),
+        value: this.objectFilter,
+        oninput: (e: Event) => {
+          this.objectFilter = (e.target as HTMLInputElement).value;
+          this.renderObjectList(list, c?.manifest ? [...c.manifest.keys()] : [], layer);
+        },
+      });
+      const list = h('div', { class: 'list' });
+      objects.append(h('div', { class: 'muted small' }, src.layer), search, list);
+      this.renderObjectList(list, c?.manifest ? [...c.manifest.keys()] : [], layer);
+    } else if (src?.kind === 'color') {
+      objects.append(h('div', { class: 'muted small' }, `${t('idColor')}: ${layerLabel(src.layer)}`));
+      for (const [i, col] of (layer?.mask.colors ?? []).entries()) {
+        const hex = '#' + col.map((v) => Math.round(Math.min(1, Math.max(0, linToSrgb(v))) * 255).toString(16).padStart(2, '0')).join('');
+        objects.append(
+          h(
+            'div',
+            { class: 'item' },
+            h('span', { class: 'swatch', style: `background:${hex}` }),
+            h('span', {}, hex),
+            h('button', {
+              class: 'btn tiny',
+              onclick: () => {
+                layer!.mask.colors.splice(i, 1);
+                this.changed(true);
+              },
+            }, '×'),
+          ),
+        );
+      }
+    }
+    if (!d.crypto.length) objects.append(h('div', { class: 'warn small' }, t('noCrypto')));
+    if (isLossy(d.compression)) objects.append(h('div', { class: 'warn small' }, t('warnLossy', { c: d.compression.replace('_COMPRESSION', '') })));
+    this.leftPanel.replaceChildren(passes, objects);
+  }
+
+  private renderObjectList(list: HTMLElement, names: string[], layer: Layer | null) {
+    const f = this.objectFilter.toLowerCase();
+    const selected = new Set(layer?.mask.items ?? []);
+    const sorted = names.filter((n) => !f || n.toLowerCase().includes(f)).sort((a, b) => a.localeCompare(b));
+    list.replaceChildren(
+      ...sorted.slice(0, 2000).map((n) =>
+        h(
+          'div',
+          {
+            class: `item clickable ${selected.has(n) ? 'selected' : ''}`,
+            title: n,
+            onclick: (e: MouseEvent) => this.pickItem(n, e.shiftKey ? 'add' : e.altKey ? 'remove' : 'toggle'),
+          },
+          n,
+        ),
+      ),
+    );
+  }
+
+  // ---- right panel: layers and adjustments ------------------------------
+
+  private renderRight() {
+    const d = this.doc;
+    if (!d) {
+      this.rightPanel.replaceChildren();
+      return;
+    }
+    const st = this.history.state;
+    const layersSec = h('div', { class: 'section' }, h('div', { class: 'head' }, h('h3', {}, t('layers')), this.btn('+', () => this.addEmptyLayer(), { title: t('addLayer'), cls: 'tiny' })));
+    if (!st.layers.length) layersSec.append(h('div', { class: 'muted small' }, t('noLayers')));
+    const list = h('div', { class: 'layers' });
+    for (const l of [...st.layers].reverse()) {
+      const row = h(
+        'div',
+        {
+          class: `layer ${l.id === st.activeLayer ? 'active' : ''}`,
+          onclick: () => {
+            st.activeLayer = l.id;
+            this.renderAll();
+            this.needDraw = true;
+          },
+          ondblclick: () => this.renameLayer(l),
+        },
+        h('input', {
+          type: 'checkbox',
+          checked: l.visible,
+          title: t('visible'),
+          onclick: (e: Event) => e.stopPropagation(),
+          onchange: (e: Event) => {
+            l.visible = (e.target as HTMLInputElement).checked;
+            this.changed(false);
+          },
+        }),
+        h('span', { class: 'name' }, l.name),
+      );
+      list.append(row);
+    }
+    layersSec.append(list);
+    const layer = this.activeLayer();
+    if (layer) {
+      layersSec.append(
+        h(
+          'div',
+          { class: 'row buttons' },
+          this.btn(t('rename'), () => this.renameLayer(layer), { cls: 'small' }),
+          this.btn(t('duplicateLayer'), () => this.duplicateLayer(layer), { cls: 'small' }),
+          this.btn(t('deleteLayer'), () => this.deleteLayer(layer), { cls: 'small' }),
+        ),
+      );
+    }
+    const parts: Node[] = [layersSec];
+    if (layer) parts.push(this.layerProps(layer));
+    parts.push(this.globalProps());
+    this.rightPanel.replaceChildren(...parts);
+  }
+
+  private slider(label: string, value: number, min: number, max: number, step: number, def: number, set: (v: number) => void, cls = '') {
+    const num = h('span', { class: 'num' }, String(value));
+    const input = h('input', {
+      type: 'range',
+      min,
+      max,
+      step,
+      value,
+      oninput: (e: Event) => {
+        const v = Number((e.target as HTMLInputElement).value);
+        num.textContent = String(v);
+        set(v);
+        this.needComposite = true;
+      },
+      onchange: () => this.changed(false),
+      ondblclick: () => {
+        input.value = String(def);
+        num.textContent = String(def);
+        set(def);
+        this.changed(false);
+      },
+    });
+    return h('label', { class: `slider ${cls}` }, h('span', { class: 'lbl' }, label), input, num);
+  }
+
+  private check(label: string, value: boolean, set: (v: boolean) => void, opts: { disabled?: boolean; title?: string; cls?: string; rerender?: boolean } = {}) {
+    return h(
+      'label',
+      { class: `check ${opts.cls ?? ''}`, title: opts.title },
+      h('input', {
+        type: 'checkbox',
+        checked: value,
+        disabled: opts.disabled,
+        onchange: (e: Event) => {
+          set((e.target as HTMLInputElement).checked);
+          this.changed(opts.rerender ?? true);
+        },
+      }),
+      h('span', {}, label),
+    );
+  }
+
+  private layerProps(layer: Layer) {
+    const d = this.doc!;
+    const a = layer.adjust;
+    const m = layer.mask;
+    const physicalOk = this.hasPhysical();
+    const sec = h('div', { class: 'section' }, h('h3', {}, `${t('layerProps')}: ${layer.name}`));
+
+    // selection source
+    const srcSel = h('select', {
+      onchange: (e: Event) => {
+        const v = (e.target as HTMLSelectElement).value;
+        const [kind, name] = [v.slice(0, v.indexOf(':')), v.slice(v.indexOf(':') + 1)];
+        m.source = { kind: kind as 'crypto' | 'color', layer: name };
+        m.items = [];
+        m.colors = [];
+        this.changed(true);
+      },
+    });
+    for (const c of d.crypto) srcSel.append(h('option', { value: `crypto:${c.name}`, selected: m.source?.kind === 'crypto' && m.source.layer === c.name }, `Cryptomatte: ${c.name}`));
+    for (const role of ['mtlid', 'wire'] as Role[]) {
+      const ln = d.roles[role];
+      if (ln !== null && getLayer(d, ln)) {
+        srcSel.append(h('option', { value: `color:${ln}`, selected: m.source?.kind === 'color' && m.source.layer === ln }, `${t('idColor')}: ${layerLabel(ln)}`));
+      }
+    }
+    sec.append(h('label', { class: 'row' }, h('span', {}, t('selectBy')), srcSel));
+    sec.append(
+      h(
+        'div',
+        { class: 'row checks' },
+        this.check(t('showMask'), this.showMask, (v) => {
+          this.showMask = v;
+          this.needDraw = true;
+        }, { rerender: false }),
+        this.check(t('invert'), m.invert, (v) => (m.invert = v), { cls: 'adv' }),
+        this.btn(t('clearSelection'), () => {
+          m.items = [];
+          m.colors = [];
+          this.changed(true);
+        }, { cls: 'small' }),
+      ),
+    );
+    sec.append(this.slider(t('feather'), m.feather, 0, 50, 1, 0, (v) => (m.feather = v), 'adv'));
+    if (m.source?.kind === 'color') sec.append(this.slider(t('tolerance'), m.tolerance, 0.001, 0.2, 0.001, 0.02, (v) => (m.tolerance = v), 'adv'));
+
+    // adjustments
+    sec.append(
+      this.check(t('physical'), a.physical && physicalOk, (v) => (a.physical = v), {
+        disabled: !physicalOk,
+        title: physicalOk ? '' : t('physicalHint'),
+      }),
+    );
+    if (!physicalOk) sec.append(h('div', { class: 'muted small' }, t('physicalHint')));
+
+    sec.append(this.slider(t('hue'), a.hue, -180, 180, 1, 0, (v) => (a.hue = v)));
+    sec.append(this.slider(t('saturation'), a.saturation, -100, 100, 1, 0, (v) => (a.saturation = v)));
+    sec.append(this.slider(t('lightness'), a.lightness, -100, 100, 1, 0, (v) => (a.lightness = v)));
+    sec.append(this.slider(t('brightness'), a.brightness, -200, 200, 1, 0, (v) => (a.brightness = v), 'adv'));
+    sec.append(this.slider(t('contrast'), a.contrast, -100, 100, 1, 0, (v) => (a.contrast = v), 'adv'));
+
+    // replace color
+    const colorInput = h('input', {
+      type: 'color',
+      value: a.replaceColor,
+      oninput: (e: Event) => {
+        a.replaceColor = (e.target as HTMLInputElement).value;
+        a.replace = true;
+        replaceBox.checked = true;
+        this.needComposite = true;
+      },
+      onchange: () => this.changed(false),
+    });
+    const replaceLabel = this.check(t('replaceColor'), a.replace, (v) => (a.replace = v), { rerender: false });
+    const replaceBox = replaceLabel.querySelector('input')!;
+    const swatches = h(
+      'div',
+      { class: 'swatches' },
+      ...RAL.map((s) =>
+        h('button', {
+          class: 'swatch-btn',
+          style: `background:${s.hex}`,
+          title: `${s.code} — ${s.name[getLang() === 'ru' ? 0 : 1]}`,
+          onclick: () => {
+            a.replaceColor = s.hex;
+            a.replace = true;
+            this.changed(true);
+          },
+        }),
+      ),
+    );
+    sec.append(h('div', { class: 'row' }, replaceLabel, colorInput), swatches);
+    sec.append(this.slider(t('keepTexture'), a.keepTexture, 0, 100, 1, 70, (v) => (a.keepTexture = v)));
+
+    // colorize
+    sec.append(this.check(t('colorize'), a.colorize, (v) => (a.colorize = v), { cls: 'adv' }));
+    if (a.colorize) {
+      sec.append(this.slider(t('hue'), a.colorizeHue, 0, 360, 1, 30, (v) => (a.colorizeHue = v), 'adv'));
+      sec.append(this.slider(t('saturation'), a.colorizeSat, 0, 100, 1, 50, (v) => (a.colorizeSat = v), 'adv'));
+    }
+
+    if (d.roles.reflect !== null && getLayer(d, d.roles.reflect)) {
+      sec.append(this.slider(t('reflections') + ', %', a.reflections, 0, 300, 1, 100, (v) => (a.reflections = v)));
+    }
+    sec.append(this.slider(t('opacity') + ', %', a.opacity, 0, 100, 1, 100, (v) => (a.opacity = v)));
+    sec.append(
+      this.btn(t('reset'), () => {
+        const keep = a.physical;
+        layer.adjust = { ...defaultAdjust(), physical: keep };
+        this.changed(true);
+      }, { cls: 'small' }),
+    );
+    return sec;
+  }
+
+  private globalProps() {
+    const g = this.history.state.global;
+    const d = this.doc!;
+    const sec = h('div', { class: 'section' }, h('h3', {}, t('global')));
+    sec.append(this.slider(t('exposure') + ', EV', g.exposure, -5, 5, 0.05, 0, (v) => ((g.exposure = v), (this.needDraw = true))));
+    sec.append(this.slider(t('highlights'), g.highlights, 0, 100, 1, 0, (v) => ((g.highlights = v), (this.needDraw = true))));
+    sec.append(this.slider(t('saturation'), g.saturation, -100, 100, 1, 0, (v) => ((g.saturation = v), (this.needDraw = true)), 'adv'));
+    sec.append(this.slider(t('contrast'), g.contrast, -100, 100, 1, 0, (v) => ((g.contrast = v), (this.needDraw = true)), 'adv'));
+    const viewSel = h('select', {
+      onchange: (e: Event) => {
+        const v = (e.target as HTMLSelectElement).value;
+        this.setView(v || null);
+      },
+    });
+    viewSel.append(h('option', { value: '' }, t('viewResult')));
+    for (const l of d.layers) viewSel.append(h('option', { value: `pass:${l.name}`, selected: this.viewKey === `pass:${l.name}` }, layerLabel(l.name)));
+    for (const c of d.crypto) viewSel.append(h('option', { value: `crypto:${c.name}`, selected: this.viewKey === `crypto:${c.name}` }, `${t('cryptoView')}: ${c.name}`));
+    sec.append(h('label', { class: 'row adv' }, h('span', {}, t('view')), viewSel));
+    return sec;
+  }
+
+  // ---- state helpers ------------------------------------------------------
+
+  private activeLayer(): Layer | null {
+    const st = this.history.state;
+    return st.layers.find((l) => l.id === st.activeLayer) ?? null;
+  }
+
+  private defaultSource(): MaskSource | null {
+    const d = this.doc;
+    if (!d) return null;
+    const mat = d.crypto.find((c) => /mat/i.test(c.name)) ?? d.crypto[0];
+    if (mat) return { kind: 'crypto', layer: mat.name };
+    for (const role of ['mtlid', 'wire'] as Role[]) {
+      const ln = d.roles[role];
+      if (ln !== null && getLayer(d, ln)) return { kind: 'color', layer: ln };
+    }
+    return null;
+  }
+
+  private hasPhysical(): boolean {
+    const d = this.doc;
+    return !!d && !!getLayer(d, d.roles.albedo) && !!getLayer(d, d.roles.lighting);
+  }
+
+  /** Call after any edit. Commits an undo step and schedules a backup. */
+  private changed(rerender: boolean) {
+    this.history.commit();
+    this.needComposite = true;
+    if (rerender) this.renderAll();
+    else this.renderToolbar();
+    this.scheduleBackup();
+  }
+
+  private isDirty() {
+    return !!this.doc && this.history.revision !== this.savedRevision && this.history.state.layers.length > 0;
+  }
+
+  private undo() {
+    if (this.history.undo()) {
+      this.needComposite = true;
+      this.renderAll();
+      this.scheduleBackup();
+    }
+  }
+
+  private redo() {
+    if (this.history.redo()) {
+      this.needComposite = true;
+      this.renderAll();
+      this.scheduleBackup();
+    }
+  }
+
+  private addEmptyLayer() {
+    const st = this.history.state;
+    const l = createLayer(`${t('newLayerName')} ${st.layers.length + 1}`, this.defaultSource());
+    st.layers.push(l);
+    st.activeLayer = l.id;
+    this.changed(true);
+  }
+
+  private renameLayer(l: Layer) {
+    const name = prompt(t('rename'), l.name);
+    if (name && name.trim()) {
+      l.name = name.trim();
+      this.changed(true);
+    }
+  }
+
+  private duplicateLayer(l: Layer) {
+    const st = this.history.state;
+    const copy: Layer = { ...JSON.parse(JSON.stringify(l)), id: createLayer('', null).id, name: l.name + ' +' };
+    st.layers.splice(st.layers.indexOf(l) + 1, 0, copy);
+    st.activeLayer = copy.id;
+    this.changed(true);
+  }
+
+  private deleteLayer(l: Layer) {
+    const st = this.history.state;
+    st.layers = st.layers.filter((x) => x.id !== l.id);
+    st.activeLayer = st.layers.length ? st.layers[st.layers.length - 1].id : null;
+    this.renderer.deleteTexture('mask:' + l.id);
+    this.uploadedMasks.delete(l.id);
+    this.changed(true);
+  }
+
+  /** Adds/removes/toggles a Cryptomatte name in the active layer (creates one if needed). */
+  private pickItem(name: string, mode: 'add' | 'remove' | 'toggle' | 'new') {
+    const st = this.history.state;
+    let layer = this.activeLayer();
+    const src = layer?.mask.source ?? this.defaultSource();
+    if (mode === 'new' || !layer || layer.mask.source?.kind !== 'crypto') {
+      if (mode === 'remove') return;
+      const existing = st.layers.find((l) => l.mask.source?.kind === 'crypto' && l.mask.items.length === 1 && l.mask.items[0] === name);
+      if (existing && mode === 'new') {
+        st.activeLayer = existing.id;
+        this.renderAll();
+        this.needDraw = true;
+        return;
+      }
+      if (mode === 'new' || !layer || layer.mask.source?.kind !== 'crypto') {
+        layer = createLayer(name, src?.kind === 'crypto' ? src : this.defaultSource());
+        st.layers.push(layer);
+        st.activeLayer = layer.id;
+      }
+    }
+    const items = layer.mask.items;
+    const i = items.indexOf(name);
+    if (mode === 'remove' || (mode === 'toggle' && i >= 0)) {
+      if (i >= 0) items.splice(i, 1);
+    } else if (i < 0) items.push(name);
+    this.changed(true);
+  }
+
+  private pickColor(col: [number, number, number], src: MaskSource, mode: 'add' | 'remove' | 'new') {
+    const st = this.history.state;
+    let layer = this.activeLayer();
+    const hex = '#' + col.map((v) => Math.round(Math.min(1, Math.max(0, linToSrgb(v))) * 255).toString(16).padStart(2, '0')).join('');
+    if (mode === 'new' || !layer || layer.mask.source?.kind !== 'color') {
+      if (mode === 'remove') return;
+      layer = createLayer(`${t('idColor')} ${hex}`, src);
+      st.layers.push(layer);
+      st.activeLayer = layer.id;
+    }
+    const m = layer.mask;
+    const near = (c: number[]) => Math.max(...c.map((v, k) => Math.abs(v - col[k]))) <= m.tolerance;
+    if (mode === 'remove') m.colors = m.colors.filter((c) => !near(c));
+    else if (!m.colors.some(near)) m.colors.push(col);
+    this.changed(true);
+  }
+
+  // ---- GPU sync -----------------------------------------------------------
+
+  private uploadRole(role: Role) {
+    const d = this.doc;
+    if (!d) return;
+    if (role !== 'beauty' && role !== 'albedo' && role !== 'lighting' && role !== 'reflect') return;
+    const pl = getLayer(d, d.roles[role]);
+    if (pl) this.renderer.setPass(role, layerToRGBA16(pl, d.width * d.height));
+    else this.renderer.deleteTexture(role);
+    this.means.clear();
+    this.needComposite = true;
+  }
+
+  private invalidateMasks() {
+    this.masks?.clear();
+    this.uploadedMasks.clear();
+    this.means.clear();
+    this.needComposite = true;
+  }
+
+  private composite() {
+    this.needComposite = false;
+    const d = this.doc;
+    if (!d || !this.masks) return;
+    const st = this.history.state;
+    const physicalOk = this.hasPhysical();
+    const uniforms: LayerUniforms[] = [];
+    for (const l of st.layers) {
+      const specKey = JSON.stringify(l.mask);
+      if (this.uploadedMasks.get(l.id) !== specKey) {
+        const mask = this.masks.get(l.mask);
+        this.renderer.setMask('mask:' + l.id, mask);
+        this.uploadedMasks.set(l.id, specKey);
+      }
+      if (!l.visible) continue;
+      uniforms.push(this.layerUniforms(l, physicalOk));
+    }
+    this.renderer.runComposite(uniforms, physicalOk, !!getLayer(d, d.roles.reflect));
+    this.needDraw = true;
+  }
+
+  private layerUniforms(l: Layer, physicalOk: boolean): LayerUniforms {
+    const a: Adjust = l.adjust;
+    const physical = a.physical && physicalOk;
+    let meanEnc: [number, number, number] = [0.5, 0.5, 0.5];
+    if (a.replace) {
+      const key = JSON.stringify(l.mask) + physical;
+      if (!this.means.has(key)) {
+        const mean = maskedMean(this.doc!, physical ? this.doc!.roles.albedo : this.doc!.roles.beauty, this.masks!.get(l.mask));
+        this.means.set(key, mean.map(linToSrgb) as [number, number, number]);
+      }
+      meanEnc = this.means.get(key)!;
+    }
+    return {
+      maskKey: 'mask:' + l.id,
+      physical,
+      hue: a.hue,
+      saturation: a.saturation,
+      lightness: a.lightness,
+      brightness: a.brightness,
+      contrast: a.contrast,
+      colorize: a.colorize,
+      colorizeHS: [a.colorizeHue / 360, a.colorizeSat / 100],
+      replace: a.replace,
+      replaceColor: hexToRgb(a.replaceColor),
+      keep: a.keepTexture / 100,
+      reflections: a.reflections / 100,
+      opacity: a.opacity / 100,
+      meanEnc,
+    };
+  }
+
+  private displayOptions(): DisplayOptions {
+    const g = this.history.state.global;
+    const layer = this.activeLayer();
+    return {
+      zoom: this.view.zoom,
+      panX: this.view.panX,
+      panY: this.view.panY,
+      split: this.split === null ? null : this.split * this.canvas.width,
+      showMaskKey: this.showMask && layer ? 'mask:' + layer.id : null,
+      exposure: g.exposure,
+      highlights: g.highlights / 100,
+      saturation: g.saturation / 100,
+      contrast: g.contrast / 100,
+      viewKey: this.viewKey,
+      rawDisplay: !!this.viewKey && (this.viewKey.startsWith('crypto:') || /id|wire|normal|uvw|position|zdepth/i.test(this.viewKey)),
+    };
+  }
+
+  private draw() {
+    this.needDraw = false;
+    if (!this.doc) return;
+    this.renderer.draw(this.displayOptions());
+  }
+
+  private setView(key: string | null) {
+    const d = this.doc!;
+    if (key && !this.renderer.hasTexture(key)) {
+      if (key.startsWith('pass:')) {
+        const pl = getLayer(d, key.slice(5));
+        if (pl) this.renderer.setPass(key, layerToRGBA16(pl, d.width * d.height));
+      } else if (key.startsWith('crypto:')) {
+        const c = cryptoById(d, key.slice(7));
+        if (c) this.renderer.setDisplayTexture(key, cryptoPreview(c, d.width * d.height));
+      }
+    }
+    // keep at most a few view textures in GPU memory
+    for (const k of ['pass:', 'crypto:']) void k;
+    if (this.viewKey && this.viewKey !== key) this.renderer.deleteTexture(this.viewKey);
+    this.viewKey = key;
+    this.needDraw = true;
+  }
+
+  // ---- viewport -----------------------------------------------------------
+
+  private resizeCanvas() {
+    const r = this.viewport.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.round(r.width * dpr));
+    const hh = Math.max(1, Math.round(r.height * dpr));
+    if (this.canvas.width !== w || this.canvas.height !== hh) {
+      const first = this.canvas.width <= 300;
+      this.canvas.width = w;
+      this.canvas.height = hh;
+      if (first) this.fit();
+      this.needDraw = true;
+    }
+  }
+
+  fit() {
+    const d = this.doc;
+    if (!d) return;
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    const z = Math.min(cw / d.width, ch / d.height) * 0.96;
+    this.view = { zoom: z, panX: (cw - d.width * z) / 2, panY: (ch - d.height * z) / 2 };
+    this.needDraw = true;
+    this.setStatus('');
+  }
+
+  private zoomAt(factor: number, cx: number, cy: number) {
+    const z = Math.min(32, Math.max(0.02, this.view.zoom * factor));
+    const k = z / this.view.zoom;
+    this.view.panX = cx - (cx - this.view.panX) * k;
+    this.view.panY = cy - (cy - this.view.panY) * k;
+    this.view.zoom = z;
+    this.needDraw = true;
+    this.setStatus('');
+  }
+
+  private toImage(e: MouseEvent): [number, number] | null {
+    const d = this.doc;
+    if (!d) return null;
+    const r = this.canvas.getBoundingClientRect();
+    const dpr = this.canvas.width / r.width;
+    const x = Math.floor(((e.clientX - r.left) * dpr - this.view.panX) / this.view.zoom);
+    const y = Math.floor(((e.clientY - r.top) * dpr - this.view.panY) / this.view.zoom);
+    if (x < 0 || y < 0 || x >= d.width || y >= d.height) return null;
+    return [x, y];
+  }
+
+  private bindViewport() {
+    const c = this.canvas;
+    let drag: { x: number; y: number; px: number; py: number; mode: 'pan' | 'split' } | null = null;
+    let moved = false;
+    c.addEventListener('contextmenu', (e) => e.preventDefault());
+    c.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const r = c.getBoundingClientRect();
+      const dpr = c.width / r.width;
+      this.zoomAt(Math.pow(1.0015, -e.deltaY), (e.clientX - r.left) * dpr, (e.clientY - r.top) * dpr);
+    }, { passive: false });
+    c.addEventListener('pointerdown', (e) => {
+      if (!this.doc) return;
+      const r = c.getBoundingClientRect();
+      const dpr = c.width / r.width;
+      const sx = (e.clientX - r.left) * dpr;
+      moved = false;
+      if (this.split !== null && e.button === 0 && Math.abs(sx - this.split * c.width) < 8 * dpr) {
+        drag = { x: e.clientX, y: e.clientY, px: 0, py: 0, mode: 'split' };
+      } else if (e.button === 1 || e.button === 2 || (e.button === 0 && this.spaceDown)) {
+        drag = { x: e.clientX, y: e.clientY, px: this.view.panX, py: this.view.panY, mode: 'pan' };
+      } else {
+        return;
+      }
+      c.setPointerCapture(e.pointerId);
+    });
+    c.addEventListener('pointermove', (e) => {
+      if (drag) {
+        const r = c.getBoundingClientRect();
+        const dpr = c.width / r.width;
+        if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 3) moved = true;
+        if (drag.mode === 'pan') {
+          this.view.panX = drag.px + (e.clientX - drag.x) * dpr;
+          this.view.panY = drag.py + (e.clientY - drag.y) * dpr;
+        } else {
+          this.split = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+        }
+        this.needDraw = true;
+        return;
+      }
+      this.hover(e);
+    });
+    c.addEventListener('pointerup', (e) => {
+      const wasDrag = drag;
+      drag = null;
+      if (wasDrag) {
+        if (wasDrag.mode === 'pan' && !moved && e.button === 2) void 0;
+        return;
+      }
+      if (e.button === 0) this.click(e);
+    });
+  }
+
+  private spaceDown = false;
+
+  private hover(e: MouseEvent) {
+    const d = this.doc;
+    const p = this.toImage(e);
+    if (!d || !p) {
+      this.setStatus('');
+      return;
+    }
+    const [x, y] = p;
+    const src = this.activeLayer()?.mask.source ?? this.defaultSource();
+    let info = `${x}, ${y}`;
+    if (src?.kind === 'crypto') {
+      const c = cryptoById(d, src.layer);
+      const name = c ? cryptoNameAt(c, x, y, d.width) : null;
+      if (name) info += `  ·  ${name}`;
+    } else if (src?.kind === 'color') {
+      const col = sampleLayer(getLayer(d, src.layer), x, y, d.width);
+      info += `  ·  ${col.map((v) => v.toFixed(3)).join(' ')}`;
+    }
+    this.setStatus(info);
+  }
+
+  private click(e: MouseEvent) {
+    const d = this.doc;
+    const p = this.toImage(e);
+    if (!d || !p) return;
+    const [x, y] = p;
+    const active = this.activeLayer();
+    const mode = e.shiftKey ? 'add' : e.altKey ? 'remove' : 'new';
+    const src = (mode !== 'new' ? active?.mask.source : null) ?? active?.mask.source ?? this.defaultSource();
+    if (!src) return;
+    if (src.kind === 'crypto') {
+      const c = cryptoById(d, src.layer);
+      const name = c ? cryptoNameAt(c, x, y, d.width) : null;
+      if (name) this.pickItem(name, mode);
+    } else {
+      const col = sampleLayer(getLayer(d, src.layer), x, y, d.width);
+      this.pickColor(col, src, mode);
+    }
+  }
+
+  private toggleSplit() {
+    this.split = this.split === null ? 0.5 : null;
+    this.needDraw = true;
+    this.renderToolbar();
+  }
+
+  private bindKeys() {
+    window.addEventListener('keydown', (e) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      const typing = tag === 'INPUT' && (e.target as HTMLInputElement).type !== 'range' && (e.target as HTMLInputElement).type !== 'checkbox' || tag === 'TEXTAREA' || tag === 'SELECT';
+      const ctrl = e.ctrlKey || e.metaKey;
+      if (ctrl && e.code === 'KeyZ' && !e.shiftKey) return e.preventDefault(), this.undo();
+      if (ctrl && (e.code === 'KeyY' || (e.code === 'KeyZ' && e.shiftKey))) return e.preventDefault(), this.redo();
+      if (ctrl && e.code === 'KeyS') return e.preventDefault(), this.saveProject();
+      if (ctrl && e.code === 'KeyO') return e.preventDefault(), this.openDialog();
+      if (typing || ctrl) return;
+      if (e.code === 'Space') this.spaceDown = true;
+      if (!this.doc) return;
+      if (e.code === 'KeyF') this.fit();
+      if (e.code === 'Digit1') {
+        const cx = this.canvas.width / 2;
+        const cy = this.canvas.height / 2;
+        this.zoomAt(1 / this.view.zoom, cx, cy);
+      }
+      if (e.code === 'KeyB') this.toggleSplit();
+      if (e.code === 'KeyM') {
+        this.showMask = !this.showMask;
+        this.needDraw = true;
+        this.renderRight();
+      }
+      if (e.code === 'Delete') {
+        const l = this.activeLayer();
+        if (l) this.deleteLayer(l);
+      }
+    });
+    window.addEventListener('keyup', (e) => {
+      if (e.code === 'Space') this.spaceDown = false;
+    });
+    const stop = (e: DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    window.addEventListener('dragover', stop);
+    window.addEventListener('drop', (e) => {
+      stop(e);
+      const f = e.dataTransfer?.files?.[0];
+      if (!f) return;
+      if (/\.(rpsproj|json)$/i.test(f.name)) void this.openProjectFile(f);
+      else if (this.doc && /\.(png|jpe?g|exr)$/i.test(f.name) && !/\.exr$/i.test(f.name)) void this.addPassFile(f);
+      else void this.openFile(f);
+    });
+  }
+
+  // ---- loading ------------------------------------------------------------
+
+  async openDialog() {
+    const f = await pickFile('.exr,.png,.jpg,.jpeg');
+    if (f) await this.openFile(f);
+  }
+
+  private showProgress(text: string, frac: number | null) {
+    this.overlay.hidden = false;
+    this.overlay.replaceChildren(
+      h('div', { class: 'progress' }, h('div', {}, text), h('div', { class: 'bar' }, h('div', { style: `width:${Math.round((frac ?? 0) * 100)}%` }))),
+    );
+  }
+
+  async openFile(file: File, opts: { path?: string; buffer?: ArrayBuffer } = {}) {
+    if (this.isDirty() && !confirm(t('unsaved'))) return;
+    const path = opts.path ?? pathOf(file);
+    this.showProgress(`${t('loading')} ${file.name} (${formatSize(file.size)})`, 0);
+    try {
+      let doc: Doc;
+      if (/\.exr$/i.test(file.name)) {
+        const img = await decodeInWorker(file, opts.buffer, (f) => this.showProgress(`${t('loading')} ${file.name} (${formatSize(file.size)})`, f));
+        doc = buildDoc(img, file.name, file.size, path);
+      } else {
+        const { rgba, width, height } = await decodeImage(file);
+        doc = {
+          fileName: file.name,
+          filePath: path,
+          fileSize: file.size,
+          width,
+          height,
+          compression: file.type.replace('image/', '').toUpperCase() || 'IMAGE',
+          layers: [imageToLayer('', rgba, width * height, true)],
+          crypto: [],
+          roles: { beauty: '', albedo: null, lighting: null, reflect: null, mtlid: null, wire: null },
+        };
+      }
+      this.setDoc(doc);
+    } catch (err) {
+      const code = (err as Error).message;
+      const key = `err${code}`;
+      this.toast(hasKey(key) ? t(key) : `${t('errGeneric')}: ${code}`, 'error');
+      this.overlay.hidden = !!this.doc;
+      if (!this.doc) this.renderAll();
+    }
+  }
+
+  private setDoc(doc: Doc) {
+    if (doc.width > this.renderer.maxTextureSize || doc.height > this.renderer.maxTextureSize) {
+      throw new Error(`image ${doc.width}×${doc.height} exceeds GPU limit ${this.renderer.maxTextureSize}`);
+    }
+    this.doc = doc;
+    this.masks = new MaskCache(doc);
+    this.uploadedMasks.clear();
+    this.means.clear();
+    this.viewKey = null;
+    this.renderer.setSize(doc.width, doc.height);
+    for (const r of ROLES) this.uploadRole(r);
+    this.projectPath = undefined;
+    const pending = this.pendingProject;
+    this.pendingProject = null;
+    if (pending && pending.source.width === doc.width && pending.source.height === doc.height) {
+      this.applyProject(pending);
+    } else {
+      this.history.reset(initialState());
+    }
+    this.savedRevision = this.history.revision;
+    this.backupRevision = this.history.revision;
+    this.overlay.hidden = true;
+    this.fit();
+    this.renderAll();
+    this.needComposite = true;
+    if (isLossy(doc.compression) && doc.crypto.length) this.toast(t('warnLossy', { c: doc.compression.replace('_COMPRESSION', '') }), 'error');
+  }
+
+  private addPassDialog() {
+    void pickFile('.png,.jpg,.jpeg,.exr').then((f) => f && this.addPassFile(f));
+  }
+
+  private async addPassFile(file: File) {
+    const d = this.doc;
+    if (!d) return;
+    try {
+      let layer;
+      if (/\.exr$/i.test(file.name)) {
+        const img = await decodeInWorker(file, undefined, () => {});
+        const sub = buildDoc(img, file.name, file.size);
+        if (sub.width !== d.width || sub.height !== d.height) throw new Error(t('passSizeMismatch'));
+        const base = file.name.replace(/\.[^.]+$/, '');
+        for (const l of sub.layers) {
+          l.name = l.name ? `${base}.${l.name}` : base;
+          d.layers.push(l);
+        }
+        d.crypto.push(...sub.crypto);
+        layer = sub.layers[0];
+      } else {
+        const img = await decodeImage(file);
+        if (img.width !== d.width || img.height !== d.height) throw new Error(t('passSizeMismatch'));
+        const name = file.name.replace(/\.[^.]+$/, '');
+        layer = imageToLayer(name, img.rgba, img.width * img.height, true);
+        d.layers.push(layer);
+      }
+      // ask for a role
+      const sel = h('select', {});
+      for (const r of ROLES) sel.append(h('option', { value: r }, t(`role_${r}` as Key)));
+      sel.append(h('option', { value: '' }, t('none')));
+      const guess = /id|mask/i.test(file.name) ? 'mtlid' : /wire/i.test(file.name) ? 'wire' : /refl/i.test(file.name) ? 'reflect' : /raw|light/i.test(file.name) ? 'lighting' : /source|albedo|diffuse/i.test(file.name) ? 'albedo' : '';
+      sel.value = guess;
+      this.modal(t('passFile'), h('label', { class: 'row' }, h('span', {}, t('openPassFileRole')), sel), [
+        {
+          label: t('apply'),
+          primary: true,
+          onclick: () => {
+            const role = sel.value as Role | '';
+            if (role && layer) {
+              d.roles[role] = layer.name;
+              this.uploadRole(role);
+              this.invalidateMasks();
+            }
+            this.renderAll();
+          },
+        },
+      ]);
+      this.renderAll();
+    } catch (err) {
+      this.toast(String((err as Error).message), 'error');
+    }
+  }
+
+  // ---- project, backups, export ------------------------------------------
+
+  private applyProject(p: ProjectFile) {
+    const d = this.doc!;
+    for (const r of ROLES) {
+      const v = p.roles?.[r];
+      if (v !== undefined && (v === null || getLayer(d, v))) {
+        d.roles[r] = v;
+        this.uploadRole(r);
+      }
+    }
+    const state = { ...initialState(), ...p.state, global: { ...defaultGlobal(), ...p.state.global } };
+    state.layers = state.layers.map((l) => ({ ...l, adjust: { ...defaultAdjust(), ...l.adjust } }));
+    this.history.reset(state);
+    this.invalidateMasks();
+  }
+
+  async saveProject() {
+    const d = this.doc;
+    if (!d) return;
+    const json = serializeProject(d, this.history.state);
+    const name = d.fileName.replace(/\.[^.]+$/, '') + '.rpsproj';
+    const res = await saveAs(name, json, [{ name: 'Render Pass Studio', extensions: ['rpsproj'] }], this.projectPath);
+    if (res) {
+      if (desktop) this.projectPath = res;
+      this.savedRevision = this.history.revision;
+      this.toast(t('saved'));
+      this.backupNow();
+    }
+  }
+
+  private async openProjectDialog() {
+    const f = await pickFile('.rpsproj,.json');
+    if (f) await this.openProjectFile(f);
+  }
+
+  async openProjectFile(file: File) {
+    try {
+      const p = parseProject(await file.text());
+      await this.loadProject(p, pathOf(file));
+    } catch {
+      this.toast(t('errProject'), 'error');
+    }
+  }
+
+  private async loadProject(p: ProjectFile, projectPath?: string) {
+    const d = this.doc;
+    if (d && d.width === p.source.width && d.height === p.source.height && (d.fileName === p.source.fileName || confirm(`${p.source.fileName} → ${d.fileName}?`))) {
+      this.applyProject(p);
+      this.projectPath = projectPath;
+      this.savedRevision = this.history.revision;
+      this.renderAll();
+      return;
+    }
+    if (desktop && p.source.filePath) {
+      try {
+        const buf = await desktop.readFile(p.source.filePath);
+        this.pendingProject = p;
+        await this.openFile(new File([], p.source.fileName), { path: p.source.filePath, buffer: buf });
+        this.projectPath = projectPath;
+        return;
+      } catch {
+        /* fall through: ask the user */
+      }
+    }
+    this.pendingProject = p;
+    this.toast(`${t('projectNeedsExr')}: ${p.source.fileName}`);
+    await this.openDialog();
+  }
+
+  private scheduleBackup() {
+    if (!this.doc) return;
+    const wait = Math.max(0, this.lastBackupTime + BACKUP_INTERVAL - Date.now());
+    clearTimeout(this.backupTimer);
+    this.backupTimer = window.setTimeout(() => this.backupNow(), Math.max(wait, 3000));
+  }
+
+  private backupNow() {
+    const d = this.doc;
+    if (!d || this.history.revision === this.backupRevision || !this.history.state.layers.length) return;
+    this.backupRevision = this.history.revision;
+    this.lastBackupTime = Date.now();
+    void writeBackup(projectKey(d), serializeProject(d, this.history.state));
+  }
+
+  private async backupsDialog() {
+    const list = await listBackups();
+    const body = h('div', { class: 'backups' }, h('p', { class: 'muted small' }, t('backupsHint')));
+    if (!list.length) body.append(h('p', {}, t('noBackups')));
+    let close = () => {};
+    for (const b of list.slice(0, 100)) {
+      body.append(
+        h(
+          'div',
+          { class: 'item' },
+          h('span', { class: 'grow' }, `${new Date(b.time).toLocaleString(getLang())} — ${b.project}`),
+          this.btn(t('restore'), async () => {
+            close();
+            try {
+              const p = parseProject(await readBackup(b.id));
+              await this.loadProject(p);
+              this.history.commit();
+              this.toast(t('restored'));
+            } catch {
+              this.toast(t('errProject'), 'error');
+            }
+          }, { cls: 'small' }),
+        ),
+      );
+    }
+    const buttons = desktop ? [{ label: t('openBackupsFolder'), onclick: () => void desktop!.openBackupsFolder() }] : [];
+    close = this.modal(t('backups'), body, buttons);
+  }
+
+  private exportDialog() {
+    const d = this.doc;
+    if (!d) return;
+    const run = async (type: 'image/png' | 'image/jpeg') => {
+      this.composite();
+      const px = this.renderer.exportPixels(this.displayOptions());
+      const canvas = document.createElement('canvas');
+      canvas.width = d.width;
+      canvas.height = d.height;
+      canvas.getContext('2d')!.putImageData(new ImageData(px as unknown as Uint8ClampedArray<ArrayBuffer>, d.width, d.height), 0, 0);
+      const blob: Blob = await new Promise((res) => canvas.toBlob((b) => res(b!), type, 0.95));
+      const ext = type === 'image/png' ? 'png' : 'jpg';
+      const name = d.fileName.replace(/\.[^.]+$/, '') + '_edit.' + ext;
+      const saved = await saveAs(name, new Uint8Array(await blob.arrayBuffer()), [{ name: ext.toUpperCase(), extensions: [ext] }]);
+      if (saved) this.toast(`${t('exportDone')}: ${saved}`);
+    };
+    this.modal(t('export'), h('p', {}, `${d.width}×${d.height}`), [
+      { label: t('exportPng'), onclick: () => void run('image/png'), primary: true },
+      { label: t('exportJpg'), onclick: () => void run('image/jpeg') },
+    ]);
+  }
+
+  /** Test hook: returns the composited image of the current state. */
+  debugExport(): { width: number; height: number; data: number[] } | null {
+    const d = this.doc;
+    if (!d) return null;
+    this.composite();
+    const px = this.renderer.exportPixels(this.displayOptions());
+    return { width: d.width, height: d.height, data: Array.from(px) };
+  }
+}
+
+// ---- helpers ----------------------------------------------------------------
+
+function decodeInWorker(file: File, buffer: ArrayBuffer | undefined, onProgress: (f: number) => void): Promise<ExrImage> {
+  return new Promise((resolve, reject) => {
+    const w = new Worker(new URL('./exr/worker.ts', import.meta.url), { type: 'module' });
+    w.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === 'progress') onProgress(m.value);
+      else if (m.type === 'done') {
+        w.terminate();
+        resolve(m.image);
+      } else if (m.type === 'error') {
+        w.terminate();
+        reject(new Error(m.code));
+      }
+    };
+    w.onerror = (e) => {
+      w.terminate();
+      reject(new Error(e.message));
+    };
+    if (buffer) w.postMessage({ buffer }, [buffer]);
+    else w.postMessage({ file });
+  });
+}
+
+async function decodeImage(file: File): Promise<{ rgba: Uint8ClampedArray; width: number; height: number }> {
+  const bmp = await createImageBitmap(file, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const c = document.createElement('canvas');
+  c.width = bmp.width;
+  c.height = bmp.height;
+  const ctx = c.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(bmp, 0, 0);
+  const data = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+  return { rgba: data, width: bmp.width, height: bmp.height };
+}
+
+function cryptoPreview(c: { ranks: { id: Uint32Array; cov: Float32Array }[] }, n: number): Uint8Array {
+  const out = new Uint8Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    let r = 0, g = 0, b = 0;
+    for (const rank of c.ranks.slice(0, 4)) {
+      const cov = rank.cov[i];
+      if (cov <= 0) continue;
+      const hsh = Math.imul(rank.id[i] ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
+      r += ((hsh & 255) / 255) * cov;
+      g += (((hsh >>> 8) & 255) / 255) * cov;
+      b += (((hsh >>> 16) & 255) / 255) * cov;
+    }
+    out[i * 4] = Math.min(255, r * 255);
+    out[i * 4 + 1] = Math.min(255, g * 255);
+    out[i * 4 + 2] = Math.min(255, b * 255);
+    out[i * 4 + 3] = 255;
+  }
+  return out;
+}
+
+export { srgbToLin };

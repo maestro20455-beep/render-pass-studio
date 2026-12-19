@@ -1,0 +1,51 @@
+// Approximate sRGB values of popular RAL Classic colors used in interiors (screen reference only).
+export interface Swatch {
+  code: string;
+  name: [string, string];
+  hex: string;
+}
+
+export const RAL: Swatch[] = [
+  { code: 'RAL 9010', name: ['Чисто-белый', 'Pure white'], hex: '#f1ece1' },
+  { code: 'RAL 9016', name: ['Транспортный белый', 'Traffic white'], hex: '#f1f0ea' },
+  { code: 'RAL 9001', name: ['Кремово-белый', 'Cream'], hex: '#e9e0d2' },
+  { code: 'RAL 9002', name: ['Светло-серый белый', 'Grey white'], hex: '#d7d5cb' },
+  { code: 'RAL 1013', name: ['Жемчужно-белый', 'Oyster white'], hex: '#e3d9c6' },
+  { code: 'RAL 1015', name: ['Светлая слоновая кость', 'Light ivory'], hex: '#e6d2b5' },
+  { code: 'RAL 1014', name: ['Слоновая кость', 'Ivory'], hex: '#dfcea1' },
+  { code: 'RAL 1001', name: ['Бежевый', 'Beige'], hex: '#d0b084' },
+  { code: 'RAL 1019', name: ['Серо-бежевый', 'Grey beige'], hex: '#a48f7a' },
+  { code: 'RAL 1011', name: ['Коричнево-бежевый', 'Brown beige'], hex: '#a38967' },
+  { code: 'RAL 8025', name: ['Бледно-коричневый', 'Pale brown'], hex: '#765d4d' },
+  { code: 'RAL 8017', name: ['Шоколадно-коричневый', 'Chocolate brown'], hex: '#45302b' },
+  { code: 'RAL 8019', name: ['Серо-коричневый', 'Grey brown'], hex: '#3d3635' },
+  { code: 'RAL 7044', name: ['Шёлково-серый', 'Silk grey'], hex: '#b7b3a8' },
+  { code: 'RAL 7035', name: ['Светло-серый', 'Light grey'], hex: '#cbd0cc' },
+  { code: 'RAL 7047', name: ['Телегрей 4', 'Telegrey 4'], hex: '#d0d0d0' },
+  { code: 'RAL 7038', name: ['Агатовый серый', 'Agate grey'], hex: '#b0b0a9' },
+  { code: 'RAL 7004', name: ['Сигнальный серый', 'Signal grey'], hex: '#9b9b9b' },
+  { code: 'RAL 7037', name: ['Пыльно-серый', 'Dusty grey'], hex: '#7f8274' },
+  { code: 'RAL 7039', name: ['Кварцевый серый', 'Quartz grey'], hex: '#6b665e' },
+  { code: 'RAL 7022', name: ['Серая умбра', 'Umbra grey'], hex: '#4b4d46' },
+  { code: 'RAL 7016', name: ['Антрацит', 'Anthracite grey'], hex: '#383e42' },
+  { code: 'RAL 7021', name: ['Чёрно-серый', 'Black grey'], hex: '#2f3234' },
+  { code: 'RAL 9005', name: ['Чёрный', 'Jet black'], hex: '#0e0e10' },
+  { code: 'RAL 6021', name: ['Бледно-зелёный', 'Pale green'], hex: '#89ac76' },
+  { code: 'RAL 6019', name: ['Пастельно-зелёный', 'Pastel green'], hex: '#b9ceac' },
+  { code: 'RAL 6011', name: ['Резедово-зелёный', 'Reseda green'], hex: '#587246' },
+  { code: 'RAL 6003', name: ['Оливково-зелёный', 'Olive green'], hex: '#424632' },
+  { code: 'RAL 6005', name: ['Зелёный мох', 'Moss green'], hex: '#114232' },
+  { code: 'RAL 5024', name: ['Пастельно-синий', 'Pastel blue'], hex: '#6093ac' },
+  { code: 'RAL 5014', name: ['Голубиный синий', 'Pigeon blue'], hex: '#637d96' },
+  { code: 'RAL 5011', name: ['Стально-синий', 'Steel blue'], hex: '#1a2b3c' },
+  { code: 'RAL 5003', name: ['Сапфирово-синий', 'Sapphire blue'], hex: '#1f3855' },
+  { code: 'RAL 4009', name: ['Пастельно-фиолетовый', 'Pastel violet'], hex: '#a18594' },
+  { code: 'RAL 4005', name: ['Сине-сиреневый', 'Blue lilac'], hex: '#6c4675' },
+  { code: 'RAL 3012', name: ['Бежево-красный', 'Beige red'], hex: '#c6846d' },
+  { code: 'RAL 3015', name: ['Светло-розовый', 'Light pink'], hex: '#d8a0a6' },
+  { code: 'RAL 3004', name: ['Пурпурно-красный', 'Purple red'], hex: '#6b1c23' },
+  { code: 'RAL 2001', name: ['Красно-оранжевый', 'Red orange'], hex: '#ba481c' },
+  { code: 'RAL 1034', name: ['Пастельно-жёлтый', 'Pastel yellow'], hex: '#eba557' },
+  { code: 'RAL 1002', name: ['Песочно-жёлтый', 'Sand yellow'], hex: '#d2aa6d' },
+  { code: 'RAL 1020', name: ['Оливково-жёлтый', 'Olive yellow'], hex: '#9f8f6e' },
+];
