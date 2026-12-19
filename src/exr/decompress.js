@@ -72,8 +72,6 @@
 
 // // End of OpenEXR license -------------------------------------------------
 
-
-/**
 import { unzlibSync } from 'fflate';
 import { fromHalfFloat, toHalfFloat } from './half.js';
 
