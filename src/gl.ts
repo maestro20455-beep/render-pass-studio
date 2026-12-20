@@ -42,6 +42,42 @@ vec3 hsl2rgb(vec3 hsl) {
 }
 `;
 
+// Material colour (SourceColor) is not denoised by Corona and has per-pixel speckle: median 3x3 removes
+// outliers, then an edge-preserving blur removes the rest, so recolouring does not add noise.
+const SMOOTH_FS = `#version 300 es
+precision highp float;
+out vec4 o;
+uniform sampler2D uSrc;
+uniform int uMode;
+#define SWAP(a, b) { vec3 t = min(a, b); b = max(a, b); a = t; }
+vec3 med9(vec3 p0, vec3 p1, vec3 p2, vec3 p3, vec3 p4, vec3 p5, vec3 p6, vec3 p7, vec3 p8) {
+  SWAP(p1, p2) SWAP(p4, p5) SWAP(p7, p8) SWAP(p0, p1) SWAP(p3, p4) SWAP(p6, p7) SWAP(p1, p2) SWAP(p4, p5) SWAP(p7, p8)
+  SWAP(p0, p3) SWAP(p5, p8) SWAP(p4, p7) SWAP(p3, p6) SWAP(p1, p4) SWAP(p2, p5) SWAP(p4, p7) SWAP(p4, p2) SWAP(p6, p4) SWAP(p4, p2)
+  return p4;
+}
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  ivec2 sz = textureSize(uSrc, 0) - 1;
+  if (uMode == 0) {
+    vec3 v[9];
+    int k = 0;
+    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) v[k++] = texelFetch(uSrc, clamp(p + ivec2(dx, dy), ivec2(0), sz), 0).rgb;
+    o = vec4(med9(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]), 1.0);
+  } else {
+    vec3 c0 = texelFetch(uSrc, p, 0).rgb;
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    for (int dy = -3; dy <= 3; dy++) for (int dx = -3; dx <= 3; dx++) {
+      vec3 c = texelFetch(uSrc, clamp(p + ivec2(dx, dy), ivec2(0), sz), 0).rgb;
+      vec3 d = c - c0;
+      float w = exp(-float(dx * dx + dy * dy) / 8.0) * exp(-dot(d, d) / (0.004 * (dot(c0, c0) + 0.01)));
+      acc += c * w;
+      wsum += w;
+    }
+    o = vec4(acc / wsum, 1.0);
+  }
+}`;
+
 const PASSES_FS = `#version 300 es
 precision highp float;
 out vec4 o;
@@ -73,8 +109,8 @@ export interface PassUniforms {
 const COMPOSITE_FS = `#version 300 es
 precision highp float;
 out vec4 o;
-uniform sampler2D uIn, uMask, uAlbedo, uLight, uReflect;
-uniform bool uPhysical, uHasReflect, uColorize, uReplace;
+uniform sampler2D uIn, uMask, uAlbedo, uLight, uReflect, uBeautyS, uBeautyO;
+uniform bool uPhysical, uHasReflect, uSplit, uColorize, uReplace;
 uniform float uHue, uSat, uLightness, uBright, uContrast, uOpacity, uReflGain, uKeep;
 uniform vec2 uColorizeHS;
 uniform vec3 uReplaceColor, uMeanEnc;
@@ -109,10 +145,21 @@ void main() {
   if (m <= 0.0) { o = inC; return; }
   vec3 res;
   if (uPhysical) {
-    vec3 alb = texelFetch(uAlbedo, p, 0).rgb;
+    vec3 alb = texelFetch(uAlbedo, p, 0).rgb;          // material colour, already denoised (median + bilateral)
     vec3 L = texelFetch(uLight, p, 0).rgb;
     vec3 newAlb = clamp(fromSRGB(adjust(toSRGB(alb))), 0.0, 1.0);
-    res = inC.rgb + (newAlb - alb) * L;
+    vec3 ratio = clamp(newAlb / max(alb, vec3(0.02)), 0.0, 8.0);
+    // diffuse part of the picture: everything except reflections; the detail comes from the clean denoised beauty,
+    // so recolouring cannot add noise
+    vec3 diffuse = uSplit ? max(inC.rgb - texelFetch(uReflect, p, 0).rgb, vec3(0.0)) : min(alb * L, inC.rgb);
+    float f = 1.0;
+    if (uReplace && uKeep < 1.0) {
+      // "keep texture" below 100 %: flatten the original texture using a blurred copy of the beauty
+      float lb = lum(texelFetch(uBeautyO, p, 0).rgb);
+      float ls = lum(texelFetch(uBeautyS, p, 0).rgb);
+      f = pow(clamp(ls / max(lb, 1e-3), 0.25, 4.0), 1.0 - uKeep);
+    }
+    res = inC.rgb + (ratio * f - 1.0) * diffuse;
   } else {
     res = fromSRGB(adjust(toSRGB(inC.rgb)));
   }
@@ -214,6 +261,7 @@ export class Renderer {
   readonly gl: WebGL2RenderingContext;
   private composite: Program;
   private passes: Program;
+  private smooth: Program;
   private display: Program;
   private vao: WebGLVertexArrayObject;
   private textures = new Map<string, WebGLTexture>();
@@ -230,13 +278,14 @@ export class Renderer {
     this.gl = gl;
     this.composite = this.program(COMPOSITE_FS);
     this.passes = this.program(PASSES_FS);
+    this.smooth = this.program(SMOOTH_FS);
     this.display = this.program(DISPLAY_FS);
     this.vao = gl.createVertexArray()!;
     gl.bindVertexArray(this.vao);
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    for (const p of [this.composite, this.passes, this.display]) {
+    for (const p of [this.composite, this.passes, this.smooth, this.display]) {
       const loc = gl.getAttribLocation(p.prog, 'aPos');
       gl.enableVertexAttribArray(loc);
       gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
@@ -331,6 +380,39 @@ export class Renderer {
     this.textures.set(key, this.texHalf(this.width, this.height, data, true));
   }
 
+  /** Uploads a pass and stores a denoised copy of it (median + edge-preserving blur) under `key`. */
+  setPassSmoothed(key: string, data: Uint16Array, iterations = 1) {
+    const gl = this.gl;
+    const raw = this.texHalf(this.width, this.height, data, false);
+    const mid = this.texHalf(this.width, this.height, null, false);
+    const out = this.texHalf(this.width, this.height, null, false);
+    const fbo = gl.createFramebuffer()!;
+    const q = this.smooth;
+    gl.useProgram(q.prog);
+    gl.bindVertexArray(this.vao);
+    gl.viewport(0, 0, this.width, this.height);
+    gl.uniform1i(q.loc.uSrc, 0);
+    const run = (src: WebGLTexture, dst: WebGLTexture, mode: number) => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dst, 0);
+      this.bind(0, src, this.black);
+      gl.uniform1i(q.loc.uMode, mode);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    };
+    run(raw, mid, 0);
+    run(mid, out, 1);
+    for (let i = 1; i < iterations; i++) {
+      run(out, mid, 1);
+      run(mid, out, 1);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(fbo);
+    gl.deleteTexture(raw);
+    gl.deleteTexture(mid);
+    this.deleteTexture(key);
+    this.textures.set(key, out);
+  }
+
   /** Uploads an RGBA8 display-referred texture (e.g. Cryptomatte preview). */
   setDisplayTexture(key: string, data: Uint8Array) {
     this.deleteTexture(key);
@@ -352,6 +434,15 @@ export class Renderer {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, tex ?? fallback);
+  }
+
+  /** Binds the passes every layer step needs (units 2-6). */
+  private bindStatic() {
+    this.bind(2, this.textures.get('albedo'), this.black);
+    this.bind(3, this.textures.get('lighting'), this.black);
+    this.bind(4, this.textures.get('reflect'), this.black);
+    this.bind(5, this.textures.get('beautySmooth'), this.black);
+    this.bind(6, this.textures.get('beauty'), this.black);
   }
 
   private passesActive(p: PassUniforms | null | undefined): boolean {
@@ -409,9 +500,10 @@ export class Renderer {
     gl.uniform1i(p.loc.uAlbedo, 2);
     gl.uniform1i(p.loc.uLight, 3);
     gl.uniform1i(p.loc.uReflect, 4);
-    this.bind(2, this.textures.get('albedo'), this.black);
-    this.bind(3, this.textures.get('lighting'), this.black);
-    this.bind(4, this.textures.get('reflect'), this.black);
+    gl.uniform1i(p.loc.uBeautyS, 5);
+    gl.uniform1i(p.loc.uBeautyO, 6);
+    gl.uniform1i(p.loc.uSplit, hasReflect ? 1 : 0);
+    this.bindStatic();
 
     const active = layers.filter((l) => this.textures.has(l.maskKey));
     if (active.length === 0 && !usePasses) {
@@ -446,9 +538,7 @@ export class Renderer {
         src = this.ping[idx].tex;
         idx = 1 - idx;
         gl.useProgram(p.prog);
-        this.bind(2, this.textures.get('albedo'), this.black);
-        this.bind(3, this.textures.get('lighting'), this.black);
-        this.bind(4, this.textures.get('reflect'), this.black);
+        this.bindStatic();
       }
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);

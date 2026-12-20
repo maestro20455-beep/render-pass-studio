@@ -754,8 +754,15 @@ export class App {
     if (!d) return;
     if (role !== 'beauty' && role !== 'albedo' && role !== 'lighting' && role !== 'reflect') return;
     const pl = getLayer(d, d.roles[role]);
-    if (pl) this.renderer.setPass(role, layerToRGBA16(pl, d.width * d.height));
-    else this.renderer.deleteTexture(role);
+    if (pl) {
+      const data = layerToRGBA16(pl, d.width * d.height);
+      if (role === 'albedo') this.renderer.setPassSmoothed('albedo', data);
+      else this.renderer.setPass(role, data);
+      if (role === 'beauty') this.renderer.setPassSmoothed('beautySmooth', data, 2);
+    } else {
+      this.renderer.deleteTexture(role);
+      if (role === 'beauty') this.renderer.deleteTexture('beautySmooth');
+    }
     this.means.clear();
     this.needComposite = true;
   }
