@@ -52,7 +52,9 @@ ${COMMON}
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
   vec4 b = texelFetch(uIn, p, 0);
-  float m = uUseMask ? texelFetch(uMask, p, 0).r * uOpacity : 1.0;
+  // inside a layer only the core of the mask is used: edge pixels mix the object with its neighbours, and a
+  // render element (e.g. emission of a lamp next to the wall) must not be cut out of them, it leaves ragged edges
+  float m = uUseMask ? smoothstep(0.5, 0.95, texelFetch(uMask, p, 0).r) * uOpacity : 1.0;
   vec3 add = uG0 * texelFetch(uP0, p, 0).rgb + uG1 * texelFetch(uP1, p, 0).rgb + uG2 * texelFetch(uP2, p, 0).rgb + uG3 * texelFetch(uP3, p, 0).rgb;
   add += uG4 * texelFetch(uP4, p, 0).rgb + uG5 * texelFetch(uP5, p, 0).rgb + uG6 * texelFetch(uP6, p, 0).rgb + uG7 * texelFetch(uP7, p, 0).rgb;
   vec3 c = b.rgb + m * add;
@@ -153,13 +155,16 @@ void main() {
     c = mix(c, vec3(1.0, 0.25, 0.55), m * 0.5);
   }
   if (uHoverOn) {
-    // light tint inside the hovered object and a bright outline at its edge
-    float m = texture(uHover, uv).r;
-    vec2 px = 1.5 / (uImgSize * uZoom);
-    float e = max(max(abs(texture(uHover, uv + vec2(px.x, 0.0)).r - m), abs(texture(uHover, uv - vec2(px.x, 0.0)).r - m)),
-                  max(abs(texture(uHover, uv + vec2(0.0, px.y)).r - m), abs(texture(uHover, uv - vec2(0.0, px.y)).r - m)));
-    c = mix(c, vec3(1.0), m * 0.18);
-    c = mix(c, vec3(1.0, 0.82, 0.45), clamp(e * 2.0, 0.0, 1.0));
+    // tint inside the hovered object and draw a thin outline along the 50% edge of its coverage
+    vec2 px = 1.25 / (uImgSize * uZoom);
+    float mc = smoothstep(0.3, 0.7, texture(uHover, uv).r);
+    float l = smoothstep(0.3, 0.7, texture(uHover, uv - vec2(px.x, 0.0)).r);
+    float r = smoothstep(0.3, 0.7, texture(uHover, uv + vec2(px.x, 0.0)).r);
+    float u = smoothstep(0.3, 0.7, texture(uHover, uv - vec2(0.0, px.y)).r);
+    float d = smoothstep(0.3, 0.7, texture(uHover, uv + vec2(0.0, px.y)).r);
+    float edge = clamp(length(vec2(r - l, d - u)) * 1.2, 0.0, 1.0);
+    c = mix(c, vec3(1.0), mc * 0.16);
+    c = mix(c, vec3(1.0, 0.82, 0.45), edge * 0.9);
   }
   if (uSplit >= 0.0 && abs(frag.x - uSplit) < 1.0) c = vec3(1.0);
   o = vec4(c, 1.0);
@@ -281,14 +286,14 @@ export class Renderer {
     return t;
   }
 
-  private tex8(w: number, h: number, data: Uint8Array, internal: number, format: number): WebGLTexture {
+  private tex8(w: number, h: number, data: Uint8Array, internal: number, format: number, smooth = false): WebGLTexture {
     const gl = this.gl;
     const t = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, t);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, gl.UNSIGNED_BYTE, data);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, smooth ? gl.LINEAR : gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     return t;
@@ -334,7 +339,7 @@ export class Renderer {
 
   setMask(key: string, data: Uint8Array | null) {
     this.deleteTexture(key);
-    if (data) this.textures.set(key, this.tex8(this.width, this.height, data, this.gl.R8, this.gl.RED));
+    if (data) this.textures.set(key, this.tex8(this.width, this.height, data, this.gl.R8, this.gl.RED, true));
   }
 
   deleteTexture(key: string) {
