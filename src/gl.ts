@@ -118,10 +118,10 @@ uniform float uHue, uSat, uLightness, uBright, uContrast, uOpacity, uReflGain, u
 uniform vec2 uColorizeHS;
 uniform vec3 uReplaceColor, uMeanEnc;
 ${COMMON}
-vec3 adjust(vec3 c) {
+vec3 adjust(vec3 c, float keep) {
   if (uReplace) {
     vec3 tex = c * (uReplaceColor / max(uMeanEnc, vec3(1e-3)));
-    c = mix(uReplaceColor, tex, uKeep);
+    c = mix(uReplaceColor, tex, keep);
   }
   float scale = max(1.0, max(c.r, max(c.g, c.b)));
   c /= scale;
@@ -150,21 +150,21 @@ void main() {
   if (uPhysical) {
     vec3 alb = texelFetch(uAlbedo, p, 0).rgb;          // material colour, already denoised (median + bilateral)
     vec3 L = texelFetch(uLight, p, 0).rgb;
-    vec3 newAlb = clamp(fromSRGB(adjust(toSRGB(alb))), 0.0, 1.0);
+    vec3 newAlb = clamp(fromSRGB(adjust(toSRGB(alb), uKeep)), 0.0, 1.0);
     vec3 ratio = clamp(newAlb / max(alb, vec3(0.02)), 0.0, 8.0);
     // diffuse part of the picture: everything except reflections; the detail comes from the clean denoised beauty,
     // so recolouring cannot add noise
     vec3 diffuse = uSplit ? max(inC.rgb - texelFetch(uReflect, p, 0).rgb, vec3(0.0)) : min(alb * L, inC.rgb);
-    float f = 1.0;
+    vec3 diffNew = ratio * diffuse;
     if (uReplace && uKeep < 1.0) {
-      // "keep texture" below 100 %: flatten the original texture using a blurred copy of the beauty
-      float lb = lum(texelFetch(uBeautyO, p, 0).rgb);
-      float ls = lum(texelFetch(uBeautyS, p, 0).rgb);
-      f = pow(clamp(ls / max(lb, 1e-3), 0.25, 4.0), 1.0 - uKeep);
+      // "keep texture" below 100 %: a flat colour lit by the pure lighting element (no material texture in it),
+      // so the surface gets the right light and shadow but none of the old texture
+      vec3 flatAlb = clamp(fromSRGB(adjust(toSRGB(alb), 0.0)), 0.0, 1.0);
+      diffNew = mix(flatAlb * L, diffNew, uKeep);
     }
-    res = inC.rgb + (ratio * f - 1.0) * diffuse;
+    res = inC.rgb + diffNew - diffuse;
   } else {
-    res = fromSRGB(adjust(toSRGB(inC.rgb)));
+    res = fromSRGB(adjust(toSRGB(inC.rgb), uKeep));
   }
   if (uHasReflect) res += (uReflGain - 1.0) * texelFetch(uReflect, p, 0).rgb;
   o = vec4(mix(inC.rgb, max(res, vec3(0.0)), m), inC.a);
