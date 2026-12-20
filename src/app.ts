@@ -812,7 +812,7 @@ export class App {
       const key = 'cmp:' + c;
       const name = needC.has(c) ? componentLayer(d, c) : null;
       if (name) {
-        if (!this.renderer.hasTexture(key)) this.renderer.setPass(key, layerToRGBA16(getLayer(d, name)!, d.width * d.height));
+        if (!this.renderer.hasTexture(key)) this.renderer.setPassSmoothed(key, layerToRGBA16(getLayer(d, name)!, d.width * d.height));
       } else this.renderer.deleteTexture(key);
     }
     const ao = needAO ? aoLayer(d) : null;

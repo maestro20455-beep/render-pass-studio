@@ -81,7 +81,7 @@ void main() {
 const PASSES_FS = `#version 300 es
 precision highp float;
 out vec4 o;
-uniform sampler2D uIn, uP0, uP1, uP2, uP3, uP4, uP5, uP6, uP7, uAO, uMask;
+uniform sampler2D uIn, uP0, uP1, uP2, uP3, uP4, uP5, uP6, uP7, uAO, uMask, uBS;
 uniform float uG0, uG1, uG2, uG3, uG4, uG5, uG6, uG7, uAOk, uOpacity;
 uniform bool uUseMask;
 ${COMMON}
@@ -93,7 +93,10 @@ void main() {
   float m = uUseMask ? smoothstep(0.5, 0.95, texelFetch(uMask, p, 0).r) * uOpacity : 1.0;
   vec3 add = uG0 * texelFetch(uP0, p, 0).rgb + uG1 * texelFetch(uP1, p, 0).rgb + uG2 * texelFetch(uP2, p, 0).rgb + uG3 * texelFetch(uP3, p, 0).rgb;
   add += uG4 * texelFetch(uP4, p, 0).rgb + uG5 * texelFetch(uP5, p, 0).rgb + uG6 * texelFetch(uP6, p, 0).rgb + uG7 * texelFetch(uP7, p, 0).rgb;
-  vec3 c = b.rgb + m * add;
+  // the strength is applied as a multiplier of the picture: add is a smoothed (denoised) share of the clean beauty,
+  // so residual noise of the separate passes is never subtracted from the picture
+  vec3 share = clamp(add / max(texelFetch(uBS, p, 0).rgb, vec3(0.02)), vec3(-1.0), vec3(4.0));
+  vec3 c = b.rgb * (1.0 + m * share);
   if (uAOk > 0.0) c *= mix(1.0, clamp(lum(texelFetch(uAO, p, 0).rgb), 0.0, 1.0), uAOk * m);
   o = vec4(max(c, vec3(0.0)), b.a);
 }`;
@@ -202,15 +205,23 @@ void main() {
     c = mix(c, vec3(1.0, 0.25, 0.55), m * 0.5);
   }
   if (uHoverOn) {
-    // tint inside the hovered object and draw a thin outline along the 50% edge of its coverage
-    vec2 px = 1.25 / (uImgSize * uZoom);
-    float mc = smoothstep(0.3, 0.7, texture(uHover, uv).r);
-    float l = smoothstep(0.3, 0.7, texture(uHover, uv - vec2(px.x, 0.0)).r);
-    float r = smoothstep(0.3, 0.7, texture(uHover, uv + vec2(px.x, 0.0)).r);
-    float u = smoothstep(0.3, 0.7, texture(uHover, uv - vec2(0.0, px.y)).r);
-    float d = smoothstep(0.3, 0.7, texture(uHover, uv + vec2(0.0, px.y)).r);
-    float edge = clamp(length(vec2(r - l, d - u)) * 1.2, 0.0, 1.0);
-    c = mix(c, vec3(1.0), mc * 0.16);
+    // blur the coverage (gaussian, sigma 1.6 image px), then draw the 50% iso-line with a constant
+    // on-screen width: one smooth contour, independent of the pixel grid and of the shown layer
+    const float SG = 1.6;
+    float sm = 0.0, ws = 0.0, gx = 0.0, gy = 0.0;
+    for (int j = -4; j <= 4; j++) {
+      for (int i = -4; i <= 4; i++) {
+        vec2 p = vec2(float(i), float(j));
+        float w = exp(-dot(p, p) / (2.0 * SG * SG));
+        float v = texture(uHover, uv + p / uImgSize).r;
+        sm += w * v; ws += w; gx += w * p.x * v; gy += w * p.y * v;
+      }
+    }
+    float m = sm / ws;
+    float g = length(vec2(gx, gy)) / (SG * SG * ws);
+    float dist = (m - 0.5) / max(g, 0.02) * uZoom;
+    float edge = (1.0 - smoothstep(0.5, 1.6, abs(dist))) * smoothstep(0.015, 0.05, g);
+    c = mix(c, vec3(1.0), smoothstep(0.3, 0.7, m) * 0.16);
     c = mix(c, vec3(1.0, 0.82, 0.45), edge * 0.9);
   }
   if (uSplit >= 0.0 && abs(frag.x - uSplit) < 1.0) c = vec3(1.0);
@@ -472,6 +483,8 @@ export class Renderer {
     this.bind(9, ao, this.black);
     gl.uniform1f(q.loc.uAOk, ao ? passes.ao : 0);
     gl.uniform1i(q.loc.uMask, 10);
+    gl.uniform1i(q.loc.uBS, 11);
+    this.bind(11, this.textures.get('beautySmooth') ?? this.textures.get('beauty'), this.black);
     this.bind(10, mask ?? undefined, this.emptyMask);
     gl.uniform1i(q.loc.uUseMask, mask ? 1 : 0);
     gl.uniform1f(q.loc.uOpacity, opacity);
