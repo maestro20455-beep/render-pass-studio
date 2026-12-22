@@ -101,6 +101,8 @@ export class App {
 
   private library: LibTexture[] = [];
   private surfaces = new Map<string, Surface | null>();
+  private dirtReady = false;
+  private dirtAsked = false;
   private sceneSize = 0; // extent of everything visible, scene units
   private showOutline = localStorage.getItem('rps.outline') !== 'off';
   private loadingImages = new Set<string>();
@@ -616,10 +618,10 @@ export class App {
     }
     // render elements inside this layer only
     const lc = LAYER_COMPONENTS.filter((c) => componentLayer(d, c));
-    if (lc.length || aoLayer(d)) {
+    if (lc.length || this.aoAvailable(d)) {
       a.passGain ??= {};
       for (const c of lc) sec.append(this.slider(t(`cmp_${c}` as Key) + ', %', a.passGain[c] ?? 100, 0, 300, 1, 100, (v) => (a.passGain[c] = v)));
-      if (aoLayer(d)) sec.append(this.slider(t('cmp_ao'), a.ao ?? 0, 0, 100, 1, 0, (v) => (a.ao = v)));
+      if (this.aoAvailable(d)) sec.append(this.slider(t('cmp_ao'), a.ao ?? 0, 0, 100, 1, 0, (v) => (a.ao = v)));
     }
     if (!sec.childElementCount) sec.append(h('div', { class: 'muted small' }, t('noComponents')));
     return [sec];
@@ -901,10 +903,41 @@ export class App {
         if (!this.renderer.hasTexture(key)) this.renderer.setPassSmoothed(key, layerToRGBA16(getLayer(d, name)!, d.width * d.height));
       } else this.renderer.deleteTexture(key);
     }
-    const ao = needAO ? aoLayer(d) : null;
+    const ao = aoLayer(d);
     if (ao) {
       if (!this.renderer.hasTexture('cmp:ao')) this.renderer.setPass('cmp:ao', layerToRGBA16(getLayer(d, ao)!, d.width * d.height));
     } else this.renderer.deleteTexture('cmp:ao');
+    // no AO element in the render: dirt from the geometry, made once per picture
+    if (needAO && !ao && !this.dirtReady) this.makeDirt();
+  }
+
+  /** Names of the geometry elements the geometric dirt needs; null when the render has none. */
+  private dirtLayers(d: Doc): [string, string] | null {
+    const names = this.allLayerNames(d);
+    const p = names.find((n) => /worldpos/i.test(n));
+    const n = names.find((x) => /normalsgeom/i.test(x));
+    return p && n ? [p, n] : null;
+  }
+
+  private makeDirt() {
+    const d = this.doc!;
+    const names = this.dirtLayers(d);
+    if (!names) return;
+    const [pn, nn] = names;
+    const pos = getLayer(d, pn);
+    const nrm = getLayer(d, nn);
+    if (!pos || !nrm) {
+      if (!this.dirtAsked) {
+        this.dirtAsked = true;
+        void this.loadExtra([pn, nn]).then(() => (this.needComposite = true));
+      }
+      return;
+    }
+    const n = d.width * d.height;
+    if (!this.sceneSize) this.sceneSize = this.measureScene(d, pos);
+    // the radius follows the size of the room, so it means the same in a 1 m and in a 10 m scene
+    this.renderer.computeDirt('dirt', layerToRGBA16(pos, n), layerToRGBA16(nrm, n), this.sceneSize * 0.07, Math.max(8, (48 * Math.max(d.width, d.height)) / 1000));
+    this.dirtReady = true;
   }
 
   private passUniforms(gain: Record<string, number> | undefined, ao: number | undefined): PassUniforms {
@@ -916,7 +949,13 @@ export class App {
       keys.push(this.renderer.hasTexture(key) ? key : null);
       gains.push(g);
     }
-    return { keys, gains, aoKey: this.renderer.hasTexture('cmp:ao') ? 'cmp:ao' : null, ao: (ao ?? 0) / 100 };
+    const aoKey = this.renderer.hasTexture('cmp:ao') ? 'cmp:ao' : this.dirtReady && this.renderer.hasTexture('dirt') ? 'dirt' : null;
+    return { keys, gains, aoKey, ao: (ao ?? 0) / 100 };
+  }
+
+  /** AO from the render, or the geometric dirt when the render has the position and normal elements. */
+  private aoAvailable(d: Doc): boolean {
+    return !!aoLayer(d) || !!this.dirtLayers(d);
   }
 
   private passProps() {
@@ -930,7 +969,7 @@ export class App {
       any = true;
       sec.append(this.slider(t(`cmp_${c}` as Key) + ', %', g.passGain[c] ?? 100, 0, 300, 1, 100, (v) => (g.passGain[c] = v)));
     }
-    if (aoLayer(d)) {
+    if (this.aoAvailable(d)) {
       any = true;
       sec.append(this.slider(t('cmp_ao'), g.ao ?? 0, 0, 100, 1, 0, (v) => (g.ao = v)));
     } else {
@@ -1891,6 +1930,8 @@ export class App {
     this.means.clear();
     this.surfaces.clear();
     this.sceneSize = 0;
+    this.dirtReady = false;
+    this.dirtAsked = false;
     this.positionAsked = false;
     this.viewKey = null;
     this.renderer.setSize(doc.width, doc.height);

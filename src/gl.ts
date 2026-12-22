@@ -101,6 +101,42 @@ void main() {
   o = vec4(max(c, vec3(0.0)), b.a);
 }`;
 
+// Geometric dirt: how much each pixel sits in a corner, from the world positions and normals of the render.
+// For sample points around the pixel, the part that rises above the pixel's tangent plane (and is near it) occludes.
+// Output: 1 = clean, lower = darker. Pixels without geometry (sky) stay clean.
+const DIRT_FS = `#version 300 es
+precision highp float;
+out vec4 o;
+uniform sampler2D uPos, uNrm;
+uniform float uR, uReach, uBias, uK;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  ivec2 sz = textureSize(uPos, 0);
+  vec3 P = texelFetch(uPos, p, 0).rgb;
+  vec3 nr = texelFetch(uNrm, p, 0).rgb * 2.0 - 1.0;
+  if (length(P) < 1e-3 || abs(length(nr) - 1.0) > 0.25) { o = vec4(1.0); return; }
+  vec3 N = normalize(nr);
+  float rot = hash(gl_FragCoord.xy) * 6.2831853;
+  float occ = 0.0, cnt = 0.0;
+  for (int k = 0; k < 16; k++) {
+    float r = uReach * sqrt((float(k) + 0.5) / 16.0);
+    float th = float(k) * 2.39996 + rot;
+    ivec2 q = p + ivec2(round(vec2(cos(th), sin(th)) * r));
+    if (q.x < 0 || q.y < 0 || q.x >= sz.x || q.y >= sz.y) continue;
+    vec3 Q = texelFetch(uPos, q, 0).rgb;
+    if (length(Q) < 1e-3) continue;
+    vec3 V = Q - P;
+    float d = length(V);
+    if (d < 1e-4) continue;
+    float c = dot(N, V) / d;
+    occ += max(c - uBias, 0.0) * (1.0 - smoothstep(0.0, uR, d));
+    cnt += 1.0;
+  }
+  float a = cnt > 0.0 ? occ / cnt : 0.0;
+  o = vec4(vec3(clamp(1.0 - uK * a, 0.0, 1.0)), 1.0);
+}`;
+
 // Removes the relief of the old covering from a lighting / reflection element inside the surface mask.
 // Mode 0: border pixels mixed with other objects take the value of the nearest clean pixels of the surface.
 // Mode 1: median over a 3x3 grid with a growing step removes thin joints.
@@ -483,6 +519,7 @@ export class Renderer {
   private smooth: Program;
   private display: Program;
   private clean: Program;
+  private dirt: Program;
   private coverProg: Program;
   private coverKeys = new Map<string, string>();
   private images = new Map<string, WebGLTexture>();
@@ -504,13 +541,14 @@ export class Renderer {
     this.smooth = this.program(SMOOTH_FS);
     this.display = this.program(DISPLAY_FS);
     this.clean = this.program(CLEAN_FS);
+    this.dirt = this.program(DIRT_FS);
     this.coverProg = this.program(COVER_FS);
     this.vao = gl.createVertexArray()!;
     gl.bindVertexArray(this.vao);
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    for (const p of [this.composite, this.passes, this.smooth, this.display, this.clean, this.coverProg]) {
+    for (const p of [this.composite, this.passes, this.smooth, this.display, this.clean, this.coverProg, this.dirt]) {
       const loc = gl.getAttribLocation(p.prog, 'aPos');
       gl.enableVertexAttribArray(loc);
       gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
@@ -638,6 +676,50 @@ export class Renderer {
     gl.deleteFramebuffer(fbo);
     gl.deleteTexture(raw);
     gl.deleteTexture(mid);
+    this.deleteTexture(key);
+    this.textures.set(key, out);
+  }
+
+  /** Geometric dirt (see DIRT_FS) from the world positions and normals, RGBA16 data; stored under `key`. */
+  computeDirt(key: string, pos: Uint16Array, nrm: Uint16Array, radius: number, reach: number) {
+    const gl = this.gl;
+    const [w, h] = [this.width, this.height];
+    const tp = this.texHalf(w, h, pos, false);
+    const tn = this.texHalf(w, h, nrm, false);
+    const raw = this.texHalf(w, h, null, false);
+    const mid = this.texHalf(w, h, null, false);
+    const out = this.texHalf(w, h, null, false);
+    const fbo = gl.createFramebuffer()!;
+    gl.bindVertexArray(this.vao);
+    gl.viewport(0, 0, w, h);
+    const q = this.dirt;
+    gl.useProgram(q.prog);
+    gl.uniform1i(q.loc.uPos, 0);
+    gl.uniform1i(q.loc.uNrm, 1);
+    gl.uniform1f(q.loc.uR, radius);
+    gl.uniform1f(q.loc.uReach, reach);
+    gl.uniform1f(q.loc.uBias, 0.12);
+    gl.uniform1f(q.loc.uK, 4.0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, raw, 0);
+    this.bind(0, tp, this.black);
+    this.bind(1, tn, this.black);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    // two median passes remove the noise of the sampling, as for the render elements
+    const sm = this.smooth;
+    gl.useProgram(sm.prog);
+    gl.uniform1i(sm.loc.uSrc, 0);
+    gl.uniform1i(sm.loc.uMode, 1);
+    let src = raw;
+    for (const dst of [mid, out, mid, out]) {
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dst, 0);
+      this.bind(0, src, this.black);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      src = dst;
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(fbo);
+    for (const t of [tp, tn, raw, mid]) gl.deleteTexture(t);
     this.deleteTexture(key);
     this.textures.set(key, out);
   }
