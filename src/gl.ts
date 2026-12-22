@@ -101,6 +101,168 @@ void main() {
   o = vec4(max(c, vec3(0.0)), b.a);
 }`;
 
+// Removes the relief of the old covering from a lighting / reflection element inside the surface mask.
+// Mode 0: border pixels mixed with other objects take the value of the nearest clean pixels of the surface.
+// Mode 1: median over a 3x3 grid with a growing step removes thin joints.
+// Mode 2: edge-preserving blur removes weak relief and grain; shadows are much stronger than it and stay.
+const CLEAN_FS = `#version 300 es
+precision highp float;
+out vec4 o;
+uniform sampler2D uSrc, uMask;
+uniform int uMode, uStep;
+uniform float uRange;
+#define SWAP(a, b) { vec3 t = min(a, b); b = max(a, b); a = t; }
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  ivec2 sz = textureSize(uSrc, 0) - 1;
+  vec4 c0 = texelFetch(uSrc, p, 0);
+  if (uMode == 0) {
+    if (texelFetch(uMask, p, 0).r > 0.97) { o = vec4(c0.rgb, 1.0); return; }
+    vec4 acc = vec4(0.0);
+    for (int dy = -4; dy <= 4; dy++) for (int dx = -4; dx <= 4; dx++) {
+      ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), sz);
+      float w = step(0.97, texelFetch(uMask, q, 0).r) * exp(-float(dx * dx + dy * dy) / 3.0);
+      acc += w * vec4(texelFetch(uSrc, q, 0).rgb, 1.0);
+    }
+    o = acc.a > 0.0 ? vec4(acc.rgb / acc.a, 1.0) : vec4(c0.rgb, 0.0);
+    return;
+  }
+  if (c0.a < 0.5) { o = c0; return; }
+  if (uMode == 2) {
+    float l0 = log(dot(c0.rgb, vec3(1.0)) + 1e-3);
+    vec4 acc = vec4(0.0);
+    for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+      vec4 s = texelFetch(uSrc, clamp(p + ivec2(dx, dy) * uStep, ivec2(0), sz), 0);
+      float d = (log(dot(s.rgb, vec3(1.0)) + 1e-3) - l0) / uRange;
+      acc += vec4(s.rgb, 1.0) * step(0.5, s.a) * exp(-float(dx * dx + dy * dy) / 3.0 - d * d);
+    }
+    o = vec4(acc.rgb / acc.a, 1.0);
+    return;
+  }
+  vec3 v[9];
+  int k = 0;
+  for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+    vec4 s = texelFetch(uSrc, clamp(p + ivec2(dx, dy) * uStep, ivec2(0), sz), 0);
+    v[k++] = s.a > 0.5 ? s.rgb : c0.rgb;
+  }
+  SWAP(v[1], v[2]) SWAP(v[4], v[5]) SWAP(v[7], v[8]) SWAP(v[0], v[1]) SWAP(v[3], v[4]) SWAP(v[6], v[7]) SWAP(v[1], v[2]) SWAP(v[4], v[5]) SWAP(v[7], v[8])
+  SWAP(v[0], v[3]) SWAP(v[5], v[8]) SWAP(v[4], v[7]) SWAP(v[3], v[6]) SWAP(v[1], v[4]) SWAP(v[2], v[5]) SWAP(v[4], v[7]) SWAP(v[4], v[2]) SWAP(v[6], v[4]) SWAP(v[4], v[2])
+  o = vec4(v[4], 1.0);
+}`;
+
+// Draws the material colour of the new covering: boards laid out on the surface in real millimetres.
+// Result: rgb = linear colour, a = 1 - joint coverage.
+const COVER_FS = `#version 300 es
+precision highp float;
+precision highp int;
+out vec4 o;
+uniform sampler2D uTex, uMask;
+uniform mat3 uH;            // (pixel - centre, 1) -> surface, mm (homogeneous)
+uniform vec2 uCenter, uOff, uBoard, uTexMM; // board: length, width; texture: along the grain, across
+uniform float uAngle, uShift, uGap, uGapDark, uVar;
+uniform int uLayout;        // 0 sheet, 1 plank, 2 herringbone, 3 chevron
+uniform bool uGrainX;       // grain runs along the picture's x axis
+float hash(ivec2 p, int s) {
+  uint h = uint(p.x) * 0x8da6b343u ^ uint(p.y) * 0xd8163841u ^ uint(s) * 0xcb1ab31fu;
+  h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+  return float(h >> 8) / 16777216.0;
+}
+vec2 surf(vec2 px) { vec3 q = uH * vec3(px - uCenter, 1.0); return q.xy / q.z; }
+// share of the footprint fw (mm) covered by a joint whose axis is d mm away
+float joint(float d, float fw) {
+  float a = max(d - fw * 0.5, -uGap * 0.5), b = min(d + fw * 0.5, uGap * 0.5);
+  return clamp((b - a) / max(fw, 1e-4), 0.0, 1.0);
+}
+vec3 tex(vec2 st, vec2 sx, vec2 sy) { // along, across (mm)
+  vec2 uv = st / uTexMM, ux = sx / uTexMM, uy = sy / uTexMM;
+  return uGrainX ? textureGrad(uTex, uv, ux, uy).rgb : textureGrad(uTex, uv.yx, ux.yx, uy.yx).rgb;
+}
+vec4 cover(vec2 q, vec2 dx, vec2 dy) {
+  float L = uBoard.x, W = uBoard.y;
+  if (uLayout == 0) return vec4(tex(q, dx, dy), 1.0);
+  ivec2 id = ivec2(0);
+  vec2 st = vec2(0.0), dir = vec2(1.0, 0.0);
+  float len = L, dEnd = 1e6;
+  vec2 endN = vec2(1.0, 0.0);
+  if (uLayout == 1) {
+    float row = floor(q.y / W);
+    float sh = uShift < 0.0 ? hash(ivec2(int(row), 7), 3) : fract(row * uShift);
+    float x = q.x + sh * L, col = floor(x / L);
+    id = ivec2(int(col), int(row));
+    st = vec2(x - col * L, q.y - row * W);
+    dEnd = min(st.x, L - st.x);
+  } else if (uLayout == 2) {
+    float k0 = floor((q.x - q.y) / (2.0 * L) + 0.5);
+    for (int j = -1; j <= 1; j++) {
+      float k = k0 + float(j);
+      float i = floor((q.y + k * L) / W);
+      float s = q.x - i * W - k * L;
+      if (s >= 0.0 && s < L) { id = ivec2(int(i) * 2, int(k)); st = vec2(s, q.y + k * L - i * W); dir = vec2(1.0, 0.0); break; }
+      i = floor((q.x - k * L) / W) + 1.0;
+      s = q.y - i * W + k * L;
+      if (s >= 0.0 && s < L) { id = ivec2(int(i) * 2 + 1, int(k)); st = vec2(s, i * W + k * L - q.x); dir = vec2(0.0, 1.0); break; }
+    }
+    endN = dir;
+    dEnd = min(st.x, L - st.x);
+  } else {
+    const float C45 = 0.70710678;
+    float C = L * C45, H = W / C45;
+    float col = floor(q.x / C), lx = q.x - col * C;
+    bool ev = mod(col, 2.0) < 0.5;
+    float y = ev ? q.y - lx : q.y + lx - C;
+    float row = floor(y / H);
+    id = ivec2(int(col), int(row));
+    float t = (y - row * H) * C45;
+    dir = ev ? vec2(C45, C45) : vec2(C45, -C45);
+    st = vec2(lx / C45 + (ev ? t : W - t), t);
+    len = L + W;
+    dEnd = min(lx, C - lx);
+  }
+  vec2 nrm = vec2(-dir.y, dir.x);
+  vec2 sx = vec2(dot(dx, dir), dot(dx, nrm)), sy = vec2(dot(dy, dir), dot(dy, nrm));
+  float dSide = min(st.y, W - st.y);
+  float g = max(joint(dSide, abs(sx.y) + abs(sy.y)), joint(dEnd, abs(dot(dx, endN)) + abs(dot(dy, endN))));
+  if (hash(id, 5) > 0.5) { st = vec2(len, W) - st; sx = -sx; sy = -sy; }
+  // every board is cut from its own place of the sheet; when the picture is smaller it is mirrored
+  vec2 room = uTexMM - vec2(len, W);
+  st += vec2(hash(id, 1), hash(id, 2)) * mix(uTexMM, room, step(vec2(0.0), room));
+  vec3 c = tex(st, sx, sy) * exp2((hash(id, 4) - 0.5) * uVar);
+  return vec4(c * (1.0 - g * uGapDark), 1.0 - g);
+}
+void main() {
+  ivec2 ip = ivec2(gl_FragCoord.xy);
+  if (texelFetch(uMask, ip, 0).r <= 0.0) { o = vec4(0.0); return; }
+  float ca = cos(uAngle), sa = sin(uAngle);
+  mat2 R = mat2(ca, -sa, sa, ca);
+  const int N = 3;
+  vec4 acc = vec4(0.0);
+  for (int j = 0; j < N; j++) for (int i = 0; i < N; i++) {
+    vec2 px = vec2(ip) + (vec2(float(i), float(j)) + 0.5) / float(N) - 0.5;
+    vec2 a = surf(px);
+    float e = 1.0 / float(N);
+    vec2 dx = R * (surf(px + vec2(e, 0.0)) - a), dy = R * (surf(px + vec2(0.0, e)) - a);
+    acc += cover(R * (a - uOff), dx, dy);
+  }
+  o = acc / float(N * N);
+}`;
+
+export interface CoverUniforms {
+  texKey: string;
+  h: number[]; // row-major, output in mm
+  center: [number, number];
+  layout: number;
+  board: [number, number];
+  texMM: [number, number]; // along the grain, across
+  grainX: boolean;
+  angle: number;
+  offset: [number, number];
+  shift: number;
+  gap: number;
+  gapDark: number;
+  variation: number;
+  clean: number; // 0..1
+}
+
 /** Whole-picture strength of render elements: gains are (strength - 1) per texture. */
 export interface PassUniforms {
   keys: (string | null)[]; // up to 8 texture keys
@@ -112,8 +274,8 @@ export interface PassUniforms {
 const COMPOSITE_FS = `#version 300 es
 precision highp float;
 out vec4 o;
-uniform sampler2D uIn, uMask, uAlbedo, uLight, uReflect, uBeautyS, uBeautyO;
-uniform bool uPhysical, uHasReflect, uSplit, uColorize, uReplace;
+uniform sampler2D uIn, uMask, uAlbedo, uLight, uReflect, uBeautyS, uBeautyO, uCoverAlb, uCoverL, uCoverR;
+uniform bool uCover, uPhysical, uHasReflect, uSplit, uColorize, uReplace;
 uniform float uHue, uSat, uLightness, uBright, uContrast, uOpacity, uReflGain, uKeep;
 uniform vec2 uColorizeHS;
 uniform vec3 uReplaceColor, uMeanEnc;
@@ -147,11 +309,20 @@ void main() {
   float m = texelFetch(uMask, p, 0).r * uOpacity;
   if (m <= 0.0) { o = inC; return; }
   vec3 res;
+  if (uCover) {
+    // new covering: its own colour under the cleaned light of the scene plus the cleaned reflections
+    vec4 cv = texelFetch(uCoverAlb, p, 0);
+    vec3 alb = clamp(fromSRGB(adjust(toSRGB(cv.rgb), uKeep)), 0.0, 1.0);
+    res = alb * texelFetch(uCoverL, p, 0).rgb;
+    if (uSplit) res += uReflGain * mix(0.35, 1.0, cv.a) * texelFetch(uCoverR, p, 0).rgb;
+    o = vec4(mix(inC.rgb, max(res, vec3(0.0)), m), inC.a);
+    return;
+  }
   if (uPhysical) {
     vec3 alb = texelFetch(uAlbedo, p, 0).rgb;          // material colour, already denoised (median + bilateral)
     vec3 L = texelFetch(uLight, p, 0).rgb;
     vec3 newAlb = clamp(fromSRGB(adjust(toSRGB(alb), uKeep)), 0.0, 1.0);
-    vec3 ratio = clamp(newAlb / max(alb, vec3(0.02)), 0.0, 8.0);
+    vec3 ratio = clamp((newAlb + 0.01) / (alb + 0.01), 0.0, 8.0); // exactly 1 when nothing is changed, even on black
     // diffuse part of the picture: everything except reflections; the detail comes from the clean denoised beauty,
     // so recolouring cannot add noise
     vec3 diffuse = uSplit ? max(inC.rgb - texelFetch(uReflect, p, 0).rgb, vec3(0.0)) : min(alb * L, inC.rgb);
@@ -245,6 +416,10 @@ export interface LayerUniforms {
   opacity: number;
   meanEnc: [number, number, number];
   passes?: PassUniforms | null;
+  cover?: CoverUniforms | null;
+  /** Change when the mask / the source passes change (cache keys of the covering). */
+  maskVersion?: string;
+  srcVersion?: string;
 }
 
 export interface DisplayOptions {
@@ -274,6 +449,10 @@ export class Renderer {
   private passes: Program;
   private smooth: Program;
   private display: Program;
+  private clean: Program;
+  private coverProg: Program;
+  private coverKeys = new Map<string, string>();
+  private images = new Map<string, WebGLTexture>();
   private vao: WebGLVertexArrayObject;
   private textures = new Map<string, WebGLTexture>();
   private ping: { tex: WebGLTexture; fbo: WebGLFramebuffer }[] = [];
@@ -291,12 +470,14 @@ export class Renderer {
     this.passes = this.program(PASSES_FS);
     this.smooth = this.program(SMOOTH_FS);
     this.display = this.program(DISPLAY_FS);
+    this.clean = this.program(CLEAN_FS);
+    this.coverProg = this.program(COVER_FS);
     this.vao = gl.createVertexArray()!;
     gl.bindVertexArray(this.vao);
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    for (const p of [this.composite, this.passes, this.smooth, this.display]) {
+    for (const p of [this.composite, this.passes, this.smooth, this.display, this.clean, this.coverProg]) {
       const loc = gl.getAttribLocation(p.prog, 'aPos');
       gl.enableVertexAttribArray(loc);
       gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
@@ -364,6 +545,7 @@ export class Renderer {
     const gl = this.gl;
     for (const t of this.textures.values()) gl.deleteTexture(t);
     this.textures.clear();
+    this.coverKeys.clear();
     for (const p of this.ping) {
       gl.deleteTexture(p.tex);
       gl.deleteFramebuffer(p.fbo);
@@ -422,6 +604,118 @@ export class Renderer {
     gl.deleteTexture(mid);
     this.deleteTexture(key);
     this.textures.set(key, out);
+  }
+
+  hasImage(key: string) {
+    return this.images.has(key);
+  }
+
+  /** Uploads a material picture (sRGB, mipmaps). Kept across renders. At most 6 stay in video memory. */
+  setImage(key: string, img: ImageBitmap) {
+    const gl = this.gl;
+    const t = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.MIRRORED_REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
+    const an = gl.getExtension('EXT_texture_filter_anisotropic');
+    if (an) gl.texParameteri(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, gl.getParameter(an.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+    this.images.set(key, t);
+    if (this.images.size > 6) {
+      const old = [...this.images.keys()].find((k) => k !== key && !this.coverUse.has(k));
+      if (old) {
+        gl.deleteTexture(this.images.get(old)!);
+        this.images.delete(old);
+      }
+    }
+  }
+
+  /** Pictures needed by the current layers; never evicted. */
+  coverUse = new Set<string>();
+
+  /** Forgets everything derived for coverings of layers that are not in the list. */
+  keepCovers(ids: Set<string>) {
+    for (const k of [...this.textures.keys()]) {
+      const m = /^cv[alr]:(.*)$/.exec(k);
+      if (m && !ids.has(m[1])) this.deleteTexture(k);
+    }
+    for (const k of [...this.coverKeys.keys()]) if (!ids.has(k.slice(2))) this.coverKeys.delete(k);
+  }
+
+  /** Prepares the three textures of a covering; recomputes only what changed. */
+  private prepareCover(maskKey: string, maskVersion: string, c: CoverUniforms, srcVersion: string) {
+    const gl = this.gl;
+    const id = maskKey.slice(5);
+    const mask = this.textures.get(maskKey)!;
+    const fbo = gl.createFramebuffer()!;
+    gl.bindVertexArray(this.vao);
+    gl.viewport(0, 0, this.width, this.height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    const target = (t: WebGLTexture) => gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+
+    const cleanKey = [maskVersion, srcVersion, c.clean].join('|');
+    if (this.coverKeys.get('c:' + id) !== cleanKey) {
+      this.coverKeys.set('c:' + id, cleanKey);
+      const q = this.clean;
+      gl.useProgram(q.prog);
+      gl.uniform1i(q.loc.uSrc, 0);
+      gl.uniform1i(q.loc.uMask, 1);
+      // the window grows with the picture size, so the result looks the same at any resolution
+      const reach = c.clean * 5 * (Math.max(this.width, this.height) / 1000);
+      for (const [role, key] of [['lighting', 'cvl:'], ['reflect', 'cvr:']]) {
+        let a = this.texHalf(this.width, this.height, null);
+        let b = this.texHalf(this.width, this.height, null);
+        const go = (src: WebGLTexture, mode: number, step: number) => {
+          target(b);
+          this.bind(1, mask, this.emptyMask); // creating a texture rebinds the active unit
+          this.bind(0, src, this.black);
+          gl.uniform1i(q.loc.uMode, mode);
+          gl.uniform1i(q.loc.uStep, step);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          [a, b] = [b, a];
+        };
+        go(this.textures.get(role) ?? this.black, 0, 1);
+        for (let s = 1; s <= reach; s *= 2) go(a, 1, s);
+        if (c.clean > 0) {
+          gl.uniform1f(q.loc.uRange, (key === 'cvr:' ? 0.2 : 0.07) * c.clean);
+          for (let s = 1; s <= reach; s *= 2) go(a, 2, s);
+        }
+        gl.deleteTexture(b);
+        this.deleteTexture(key + id);
+        this.textures.set(key + id, a);
+      }
+    }
+
+    const coverKey = JSON.stringify([maskVersion, { ...c, clean: 0 }]);
+    if (this.coverKeys.get('a:' + id) !== coverKey) {
+      this.coverKeys.set('a:' + id, coverKey);
+      if (!this.textures.has('cva:' + id)) this.textures.set('cva:' + id, this.texHalf(this.width, this.height, null));
+      const q = this.coverProg;
+      gl.useProgram(q.prog);
+      target(this.textures.get('cva:' + id)!);
+      gl.uniform1i(q.loc.uTex, 0);
+      gl.uniform1i(q.loc.uMask, 1);
+      this.bind(0, this.images.get(c.texKey), this.black);
+      this.bind(1, mask, this.emptyMask);
+      gl.uniformMatrix3fv(q.loc.uH, true, c.h);
+      gl.uniform2f(q.loc.uCenter, ...c.center);
+      gl.uniform2f(q.loc.uOff, ...c.offset);
+      gl.uniform2f(q.loc.uBoard, ...c.board);
+      gl.uniform2f(q.loc.uTexMM, ...c.texMM);
+      gl.uniform1f(q.loc.uAngle, c.angle);
+      gl.uniform1f(q.loc.uShift, c.shift);
+      gl.uniform1f(q.loc.uGap, c.gap);
+      gl.uniform1f(q.loc.uGapDark, c.gapDark);
+      gl.uniform1f(q.loc.uVar, c.variation);
+      gl.uniform1i(q.loc.uLayout, c.layout);
+      gl.uniform1i(q.loc.uGrainX, c.grainX ? 1 : 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(fbo);
   }
 
   /** Uploads an RGBA8 display-referred texture (e.g. Cryptomatte preview). */
@@ -498,6 +792,7 @@ export class Renderer {
     if (!beauty) return false;
     let src: WebGLTexture = beauty;
     let idx = 0;
+    for (const l of layers) if (l.cover && this.textures.has(l.maskKey)) this.prepareCover(l.maskKey, l.maskVersion ?? '', l.cover, l.srcVersion ?? '');
     const usePasses = this.passesActive(passes);
     if (usePasses) {
       this.runPassStep(src, this.ping[idx], passes!, null, 1);
@@ -515,6 +810,9 @@ export class Renderer {
     gl.uniform1i(p.loc.uReflect, 4);
     gl.uniform1i(p.loc.uBeautyS, 5);
     gl.uniform1i(p.loc.uBeautyO, 6);
+    gl.uniform1i(p.loc.uCoverAlb, 7);
+    gl.uniform1i(p.loc.uCoverL, 8);
+    gl.uniform1i(p.loc.uCoverR, 9);
     gl.uniform1i(p.loc.uSplit, hasReflect ? 1 : 0);
     this.bindStatic();
 
@@ -528,6 +826,13 @@ export class Renderer {
       gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
       this.bind(0, src, this.black);
       this.bind(1, this.textures.get(l.maskKey), this.emptyMask);
+      gl.uniform1i(p.loc.uCover, l.cover ? 1 : 0);
+      if (l.cover) {
+        const id = l.maskKey.slice(5);
+        this.bind(7, this.textures.get('cva:' + id), this.black);
+        this.bind(8, this.textures.get('cvl:' + id), this.black);
+        this.bind(9, this.textures.get('cvr:' + id), this.black);
+      }
       gl.uniform1i(p.loc.uPhysical, l.physical && hasAlbedoLight ? 1 : 0);
       gl.uniform1i(p.loc.uHasReflect, hasReflect && l.reflections !== 1 ? 1 : 0);
       gl.uniform1i(p.loc.uColorize, l.colorize ? 1 : 0);

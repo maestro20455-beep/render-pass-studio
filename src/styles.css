@@ -135,3 +135,10 @@ input[type=range].cp-hue { background: linear-gradient(to right,#f00,#ff0,#0f0,#
 .cp-row { display: grid; grid-template-columns: 14px 1fr 30px; gap: 6px; align-items: center; margin: 4px 0; }
 .cp-num { text-align: right; font-size: 11px; color: var(--muted, #8b8f98); }
 .cp-sep { height: 6px; }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(52px, 1fr)); gap: 5px; margin: 6px 0; max-height: 240px; overflow-y: auto; }
+.tile { aspect-ratio: 1; padding: 2px; border: 2px solid var(--line); border-radius: 5px; background: var(--panel2) center/cover; font-size: 10px; cursor: pointer; overflow: hidden; }
+.tile.on { border-color: var(--accent); }
+.row.pair input { width: 64px; }
+input[type=number] { background: var(--panel2); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; }
+.cover { padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--line); }

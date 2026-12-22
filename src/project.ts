@@ -11,9 +11,11 @@ export interface ProjectFile {
   source: { fileName: string; filePath?: string; width: number; height: number; fileSize: number };
   roles: Record<Role, string | null>;
   state: EditState;
+  /** Pictures of the coverings used, so the project opens on another computer. */
+  textures?: { name: string; mmW: number; mmH: number; data: string }[];
 }
 
-export function serializeProject(doc: Doc, state: EditState): string {
+export function serializeProject(doc: Doc, state: EditState, textures?: ProjectFile['textures']): string {
   const p: ProjectFile = {
     app: 'render-pass-studio',
     version: PROJECT_VERSION,
@@ -21,6 +23,7 @@ export function serializeProject(doc: Doc, state: EditState): string {
     source: { fileName: doc.fileName, filePath: doc.filePath, width: doc.width, height: doc.height, fileSize: doc.fileSize },
     roles: doc.roles,
     state,
+    ...(textures?.length ? { textures } : {}),
   };
   return JSON.stringify(p, null, 2);
 }

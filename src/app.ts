@@ -2,7 +2,7 @@
 import { buildDoc, Doc, getLayer, imageToLayer, isLossy, layerLabel, layerToRGBA16, Role, ROLES, sampleLayer } from './doc';
 import { mergeBands, type ExrImage } from './exr/reader';
 import type { LoadMode } from './exr/wanted';
-import { Renderer, LayerUniforms, DisplayOptions, PassUniforms } from './gl';
+import { Renderer, LayerUniforms, CoverUniforms, DisplayOptions, PassUniforms } from './gl';
 import { getLang, hasKey, Key, setLang, t } from './i18n';
 import { cryptoById, cryptoNameAt, MaskCache, maskedMean, objectAnchor } from './masks';
 import { createColorPicker, PickerTab } from './colorpicker';
@@ -10,7 +10,9 @@ import { desktop, filesFromDrop, listBackups, pathOf, pickFile, pickFiles, readB
 import { assemble } from './assemble';
 import { aoLayer, componentLayer, COMPONENTS, LAYER_COMPONENTS, Component } from './passes';
 import { parseProject, projectKey, ProjectFile, serializeProject } from './project';
-import { Adjust, createLayer, defaultAdjust, defaultGlobal, History, initialState, Layer, MaskSource } from './state';
+import { blobToDataUrl, dataUrlToBlob, libAll, libDelete, libPut, LibTexture, makeTexture } from './library';
+import { fitSurface, SurfaceGeo } from './surface';
+import { Adjust, Cover, CoverLayout, createLayer, defaultAdjust, defaultCover, defaultGlobal, History, initialState, Layer, MaskSource } from './state';
 
 type Child = Node | string | null | undefined | false;
 
@@ -81,6 +83,12 @@ export class App {
   private pickerOpen = (JSON.parse(localStorage.getItem('rps.picker') || '{}') as { open?: boolean }).open ?? false;
   private pickerTab: PickerTab = (JSON.parse(localStorage.getItem('rps.picker') || '{}') as { tab?: PickerTab }).tab ?? 'square';
 
+  private library: LibTexture[] = [];
+  private surfaces = new Map<string, SurfaceGeo | null>();
+  private loadingImages = new Set<string>();
+  private passVersion = 0;
+  private positionAsked = false;
+
   private root: HTMLElement;
   private canvas!: HTMLCanvasElement;
   private viewport!: HTMLElement;
@@ -115,6 +123,7 @@ export class App {
       if (this.isDirty()) e.preventDefault();
     });
     (window as unknown as { rpsApp: App }).rpsApp = this;
+    void this.reloadLibrary();
     if (desktop) {
       desktop.onOpenFile((p) => void this.openPath(p));
       void this.checkUpdate(false);
@@ -516,6 +525,8 @@ export class App {
     sec.append(this.slider(t('feather'), m.feather, 0, 50, 1, 0, (v) => (m.feather = v), 'adv'));
     if (m.source?.kind === 'color') sec.append(this.slider(t('tolerance'), m.tolerance, 0.001, 0.2, 0.001, 0.02, (v) => (m.tolerance = v), 'adv'));
 
+    sec.append(this.coverProps(layer));
+
     // adjustments
     sec.append(
       this.check(t('physical'), a.physical && physicalOk, (v) => (a.physical = v), {
@@ -753,6 +764,7 @@ export class App {
     const d = this.doc;
     if (!d) return;
     if (role !== 'beauty' && role !== 'albedo' && role !== 'lighting' && role !== 'reflect') return;
+    this.passVersion++;
     const pl = getLayer(d, d.roles[role]);
     if (pl) {
       const data = layerToRGBA16(pl, d.width * d.height);
@@ -782,6 +794,8 @@ export class App {
     const physicalOk = this.hasPhysical();
     this.syncPassTextures();
     const uniforms: LayerUniforms[] = [];
+    this.renderer.coverUse = new Set(st.layers.flatMap((l) => (l.adjust.cover ? ['tex:' + l.adjust.cover.textureId] : [])));
+    this.renderer.keepCovers(new Set(st.layers.filter((l) => l.adjust.cover).map((l) => l.id)));
     for (const l of st.layers) {
       const specKey = JSON.stringify(l.mask);
       if (this.uploadedMasks.get(l.id) !== specKey) {
@@ -858,7 +872,9 @@ export class App {
     const a: Adjust = l.adjust;
     const physical = a.physical && physicalOk;
     let meanEnc: [number, number, number] = [0.5, 0.5, 0.5];
-    if (a.replace) {
+    const cover = this.coverUniforms(l);
+    if (a.replace && cover) meanEnc = this.library.find((x) => x.id === a.cover!.textureId)?.mean ?? meanEnc;
+    else if (a.replace) {
       const key = JSON.stringify(l.mask) + physical;
       if (!this.means.has(key)) {
         const mean = maskedMean(this.doc!, physical ? this.doc!.roles.albedo : this.doc!.roles.beauty, this.masks!.get(l.mask));
@@ -883,7 +899,217 @@ export class App {
       opacity: a.opacity / 100,
       meanEnc,
       passes: this.passUniforms(a.passGain, a.ao),
+      cover,
+      maskVersion: JSON.stringify(l.mask),
+      srcVersion: String(this.passVersion),
     };
+  }
+
+  // ---- new covering (floor, walls, fronts) ---------------------------------
+
+  private async reloadLibrary() {
+    try {
+      this.library = await libAll();
+      this.library.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    } catch {
+      this.library = [];
+    }
+    if (this.doc) this.renderRight();
+    this.needComposite = true;
+  }
+
+  private positionLayer(d: Doc): string | undefined {
+    return this.allLayerNames(d).find((n) => /worldpos/i.test(n));
+  }
+
+  /** Everything the GPU needs to lay the covering, or null while something is loading or impossible. */
+  private coverUniforms(l: Layer): CoverUniforms | null {
+    const c = l.adjust.cover;
+    const d = this.doc!;
+    if (!c || !this.hasPhysical()) return null;
+    const mask = this.masks!.get(l.mask);
+    if (!mask) return null;
+
+    const posName = this.positionLayer(d);
+    if (!posName) return null;
+    const pos = getLayer(d, posName);
+    if (!pos) {
+      if (!this.positionAsked) {
+        this.positionAsked = true;
+        void this.loadExtra([posName]).then(() => (this.needComposite = true));
+      }
+      return null;
+    }
+    const key = JSON.stringify(l.mask);
+    if (!this.surfaces.has(key)) {
+      const g = fitSurface(mask, d.width, (i) => sampleLayer(pos, i, 0, 0));
+      this.surfaces.set(key, g);
+      if (!g) this.toast(t('coverNoPlane'), 'error');
+      else if (g.rms > Math.max(...g.size) * 0.004) this.toast(t('coverCurved'));
+    }
+    const g = this.surfaces.get(key);
+    if (!g) return null;
+
+    const tex = this.library.find((x) => x.id === c.textureId);
+    const texKey = 'tex:' + c.textureId;
+    if (!this.renderer.hasImage(texKey)) {
+      if (tex && !this.loadingImages.has(texKey)) {
+        this.loadingImages.add(texKey);
+        void createImageBitmap(tex.blob, { colorSpaceConversion: 'none' })
+          .then((bmp) => {
+            this.renderer.setImage(texKey, bmp);
+            bmp.close();
+          })
+          .catch(() => this.toast(t('coverBadFile', { n: tex.name }), 'error'))
+          .finally(() => {
+            this.loadingImages.delete(texKey);
+            this.needComposite = true;
+          });
+      }
+      return null;
+    }
+    const mm = this.unitMm(c, g);
+    const grainX = c.texW > c.texH;
+    const h9 = g.h.map((v, i) => (i < 6 ? v * mm : v));
+    return {
+      texKey,
+      h: h9,
+      center: [g.cx, g.cy],
+      layout: ['sheet', 'plank', 'herringbone', 'chevron'].indexOf(c.layout),
+      board: [Math.max(c.length, c.width, 10), Math.max(Math.min(c.length, c.width), 10)],
+      texMM: grainX ? [c.texW, c.texH] : [c.texH, c.texW],
+      grainX,
+      // the zigzag of a herringbone runs along the room at 0 degrees
+      angle: ((c.angle + (c.layout === 'herringbone' ? 45 : 0)) * Math.PI) / 180,
+      offset: [c.offX, c.offY],
+      shift: c.shift,
+      gap: c.gap,
+      gapDark: c.gapDark / 100,
+      variation: c.variation / 100,
+      clean: c.clean / 100,
+    };
+  }
+
+  /** Scene units to mm: rooms are metres across, so the size of the surface tells the units. */
+  private unitMm(c: Cover, g: SurfaceGeo): number {
+    if (c.unit) return c.unit;
+    const s = Math.max(...g.size);
+    return s > 1000 ? 1 : s > 25 ? 10 : 1000;
+  }
+
+  private setCover(layer: Layer, tex: LibTexture | null) {
+    const a = layer.adjust;
+    if (!tex) a.cover = null;
+    else {
+      a.cover = { ...defaultCover(), ...a.cover, textureId: tex.id, textureName: tex.name, texW: tex.mmW, texH: tex.mmH };
+      a.replace = false;
+    }
+    this.changed(true);
+  }
+
+  private async addTextures(layer: Layer) {
+    const files = await pickFiles('image/*');
+    let last: LibTexture | null = null;
+    for (const [i, f] of files.entries()) {
+      if (files.length > 3) this.showProgress(f.name, i / files.length);
+      try {
+        const tex = await makeTexture(f, f.name);
+        if (!this.library.some((x) => x.id === tex.id)) await libPut(tex);
+        last = tex;
+      } catch {
+        this.toast(t('coverBadFile', { n: f.name }), 'error');
+      }
+    }
+    this.overlay.hidden = !!this.doc;
+    await this.reloadLibrary();
+    if (last && files.length === 1) this.setCover(layer, this.library.find((x) => x.id === last!.id) ?? last);
+  }
+
+  private coverProps(layer: Layer): HTMLElement {
+    const d = this.doc!;
+    const box = h('div', { class: 'cover' }, h('div', { class: 'subhead' }, t('cover')));
+    if (!this.hasPhysical() || !this.positionLayer(d)) {
+      box.append(h('div', { class: 'muted small' }, t(this.hasPhysical() ? 'coverNeedPos' : 'coverNeedLight')));
+      return box;
+    }
+    const c = layer.adjust.cover;
+    const tiles = h('div', { class: 'tiles' });
+    tiles.append(h('button', { class: `tile none ${c ? '' : 'on'}`, onclick: () => this.setCover(layer, null) }, t('coverNone')));
+    for (const x of this.library) {
+      tiles.append(
+        h('button', {
+          class: `tile ${c?.textureId === x.id ? 'on' : ''}`,
+          title: `${x.name}\n${x.width}×${x.height} px, ${t('coverDeleteHint')}`,
+          style: `background-image:url(${x.thumb})`,
+          onclick: () => this.setCover(layer, x),
+          oncontextmenu: async (e: Event) => {
+            e.preventDefault();
+            if (!confirm(t('coverDelete', { n: x.name }))) return;
+            await libDelete(x.id);
+            await this.reloadLibrary();
+          },
+        }),
+      );
+    }
+    tiles.append(h('button', { class: 'tile none', title: t('coverAdd'), onclick: () => void this.addTextures(layer) }, '+'));
+    box.append(tiles);
+    if (!this.library.length) box.append(h('div', { class: 'muted small' }, t('coverHint')));
+    if (!c) return box;
+    if (!this.library.some((x) => x.id === c.textureId)) box.append(h('div', { class: 'muted small' }, t('coverMissing', { n: c.textureName })));
+
+    const select = (label: string, opts: [string, string][], value: string, set: (v: string) => void, cls = '') =>
+      h('label', { class: `row ${cls}` }, h('span', {}, label), h('select', { onchange: (e: Event) => { set((e.target as HTMLSelectElement).value); this.changed(true); } },
+        ...opts.map(([v, n]) => h('option', { value: v, selected: v === value }, n))));
+    const pair = (label: string, a: number, b: number, set: (a: number, b: number) => void, cls = '') => {
+      const mk = (v: number) => h('input', { type: 'number', min: 10, max: 20000, value: v, onchange: () => {
+        const [x, y] = [Number(i1.value), Number(i2.value)];
+        if (x >= 10 && y >= 10) set(x, y);
+        this.changed(true);
+      } });
+      const i1 = mk(a);
+      const i2 = mk(b);
+      return h('div', { class: `row pair ${cls}` }, h('span', {}, label), i1, '×', i2);
+    };
+
+    box.append(select(t('layout'), (['plank', 'herringbone', 'chevron', 'sheet'] as CoverLayout[]).map((v) => [v, t(`ly_${v}` as Key)]), c.layout, (v) => {
+      const was = c.layout;
+      c.layout = v as CoverLayout;
+      const zig = (x: string) => x === 'herringbone' || x === 'chevron';
+      if (zig(v) && !zig(was) && c.length > 900) [c.length, c.width] = [600, 120];
+      if (v === 'plank' && zig(was) && c.length === 600) [c.length, c.width] = [1285, 192];
+    }));
+    if (c.layout !== 'sheet') {
+      box.append(pair(t('boardSize'), c.length, c.width, (a, b) => { c.length = Math.max(a, b); c.width = Math.min(a, b); }));
+      if (c.layout === 'plank') {
+        box.append(select(t('rowShift'), [['-1', t('shiftRandom')], ['0.5', '1/2'], [String(1 / 3), '1/3'], ['0', t('shiftNone')]], String(c.shift), (v) => (c.shift = Number(v))));
+      }
+    }
+    box.append(
+      h('div', { class: 'row buttons angles' }, h('span', {}, t('coverAngle')), ...[0, 45, 90, 135].map((v) => this.btn(String(v), () => { c.angle = v; this.changed(true); }, { cls: 'small', active: c.angle === v }))),
+      this.slider('', c.angle, 0, 180, 1, 0, (v) => (c.angle = v), 'adv'),
+      this.slider(t('coverOffX'), c.offX, -1500, 1500, 5, 0, (v) => (c.offX = v), 'adv'),
+      this.slider(t('coverOffY'), c.offY, -1500, 1500, 5, 0, (v) => (c.offY = v), 'adv'),
+    );
+    if (c.layout !== 'sheet') {
+      box.append(
+        this.slider(t('coverGap'), c.gap, 0, 10, 0.5, 1.5, (v) => (c.gap = v)),
+        this.slider(t('coverGapDark'), c.gapDark, 0, 100, 1, 60, (v) => (c.gapDark = v), 'adv'),
+        this.slider(t('coverVar'), c.variation, 0, 100, 1, 25, (v) => (c.variation = v)),
+      );
+    }
+    box.append(
+      this.slider(t('coverClean'), c.clean, 0, 100, 1, 60, (v) => (c.clean = v)),
+      pair(t('coverTexSize'), c.texW, c.texH, (a, b) => {
+        [c.texW, c.texH] = [a, b];
+        const x = this.library.find((q) => q.id === c.textureId);
+        if (x) {
+          [x.mmW, x.mmH] = [a, b];
+          void libPut(x);
+        }
+      }, 'adv'),
+      select(t('coverUnit'), [['0', t('unitAuto')], ['1', 'mm'], ['10', 'cm'], ['1000', 'm']], String(c.unit), (v) => (c.unit = Number(v)), 'adv'),
+    );
+    return box;
   }
 
   private displayOptions(): DisplayOptions {
@@ -1483,6 +1709,8 @@ export class App {
     this.hoverName = null;
     this.uploadedMasks.clear();
     this.means.clear();
+    this.surfaces.clear();
+    this.positionAsked = false;
     this.viewKey = null;
     this.renderer.setSize(doc.width, doc.height);
     for (const r of ROLES) this.uploadRole(r);
@@ -1560,8 +1788,21 @@ export class App {
 
   // ---- project, backups, export ------------------------------------------
 
+  private async importTextures(p: ProjectFile) {
+    for (const x of p.textures ?? []) {
+      try {
+        const tex = await makeTexture(dataUrlToBlob(x.data), x.name + '.x');
+        if (!this.library.some((q) => q.id === tex.id)) await libPut({ ...tex, mmW: x.mmW, mmH: x.mmH });
+      } catch {
+        this.toast(t('coverBadFile', { n: x.name }), 'error');
+      }
+    }
+    if (p.textures?.length) await this.reloadLibrary();
+  }
+
   private applyProject(p: ProjectFile) {
     const d = this.doc!;
+    void this.importTextures(p);
     const later: [Role, string][] = [];
     for (const r of ROLES) {
       const v = p.roles?.[r];
@@ -1590,7 +1831,9 @@ export class App {
   async saveProject() {
     const d = this.doc;
     if (!d) return;
-    const json = serializeProject(d, this.history.state);
+    const used = new Set(this.history.state.layers.map((l) => l.adjust.cover?.textureId));
+    const textures = await Promise.all(this.library.filter((x) => used.has(x.id)).map(async (x) => ({ name: x.name, mmW: x.mmW, mmH: x.mmH, data: await blobToDataUrl(x.blob) })));
+    const json = serializeProject(d, this.history.state, textures);
     const name = d.fileName.replace(/\.[^.]+$/, '') + '.rpsproj';
     const res = await saveAs(name, json, [{ name: 'Render Pass Studio', extensions: ['rpsproj'] }], this.projectPath);
     if (res) {

@@ -34,6 +34,33 @@ export interface Adjust {
   passGain: Record<string, number>;
   /** AO / dirt strength inside the mask, 0..100 */
   ao: number;
+  /** New covering (floor, wall, front) laid over the old one; null = as rendered. */
+  cover?: Cover | null;
+}
+
+export type CoverLayout = 'sheet' | 'plank' | 'herringbone' | 'chevron';
+
+export interface Cover {
+  textureId: string;
+  /** Kept to show a readable message when the texture is missing on this computer. */
+  textureName: string;
+  layout: CoverLayout;
+  length: number; // board, mm
+  width: number; // board, mm
+  /** Shift of neighbouring rows, fraction of the length; -1 = random. */
+  shift: number;
+  angle: number; // degrees
+  offX: number; // mm
+  offY: number; // mm
+  gap: number; // joint, mm
+  gapDark: number; // 0..100
+  variation: number; // tone difference between boards, 0..100
+  clean: number; // removal of the old covering's relief, 0..100
+  /** Size of the texture picture, mm. */
+  texW: number;
+  texH: number;
+  /** Scene units in mm: 1, 10 (cm), 1000 (m); 0 = guess. */
+  unit: number;
 }
 
 export interface Layer {
@@ -81,6 +108,13 @@ export function defaultAdjust(): Adjust {
     opacity: 100,
     passGain: {},
     ao: 0,
+  };
+}
+
+export function defaultCover(): Cover {
+  return {
+    textureId: '', textureName: '', layout: 'plank', length: 1285, width: 192, shift: -1, angle: 0, offX: 0, offY: 0,
+    gap: 1.5, gapDark: 60, variation: 25, clean: 60, texW: 1000, texH: 1000, unit: 0,
   };
 }
 
