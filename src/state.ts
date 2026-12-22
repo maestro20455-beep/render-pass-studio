@@ -150,6 +150,9 @@ const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 export class History {
   private past: string[] = [];
   private future: string[] = [];
+  /** Name of the step that led to each state in past / future (same order). */
+  private labels: string[] = [];
+  private futureLabels: string[] = [];
   private last: string;
   state: EditState;
   /** Increments on every commit; used to detect unsaved changes. */
@@ -165,16 +168,23 @@ export class History {
     this.last = JSON.stringify(this.state);
     this.past = [];
     this.future = [];
+    this.labels = [];
+    this.futureLabels = [];
     this.revision++;
   }
 
   /** Records the current state as an undo step if it changed since the last commit. */
-  commit(): boolean {
+  commit(label = 'Правка'): boolean {
     const now = JSON.stringify(this.state);
     if (now === this.last) return false;
     this.past.push(this.last);
-    if (this.past.length > 200) this.past.shift();
+    this.labels.push(label);
+    if (this.past.length > 200) {
+      this.past.shift();
+      this.labels.shift();
+    }
     this.future = [];
+    this.futureLabels = [];
     this.last = now;
     this.revision++;
     return true;
@@ -184,6 +194,7 @@ export class History {
     this.commit();
     const prev = this.past.pop();
     if (!prev) return false;
+    this.futureLabels.push(this.labels.pop() ?? 'Правка');
     this.future.push(this.last);
     this.last = prev;
     this.state = JSON.parse(prev);
@@ -194,11 +205,30 @@ export class History {
   redo(): boolean {
     const next = this.future.pop();
     if (!next) return false;
+    this.labels.push(this.futureLabels.pop() ?? 'Правка');
     this.past.push(this.last);
     this.last = next;
     this.state = JSON.parse(next);
     this.revision++;
     return true;
+  }
+
+  /** Every point of the history, oldest first: at = how many steps are applied there. */
+  timeline(): { label: string; at: number; state: 'done' | 'now' | 'undone' }[] {
+    const cur = this.past.length;
+    const total = cur + this.future.length;
+    const out: { label: string; at: number; state: 'done' | 'now' | 'undone' }[] = [];
+    for (let p = 0; p <= total; p++) {
+      const label = p === 0 ? 'Исходный' : p <= cur ? this.labels[p - 1] : this.futureLabels[this.futureLabels.length - (p - cur)];
+      out.push({ label, at: p, state: p < cur ? 'done' : p === cur ? 'now' : 'undone' });
+    }
+    return out;
+  }
+
+  /** Moves to a point of the timeline: undoes or redoes steps. */
+  goTo(at: number) {
+    while (this.past.length > at) this.undo();
+    while (this.past.length < at && this.future.length) this.redo();
   }
 
   get canUndo() {

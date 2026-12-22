@@ -362,7 +362,7 @@ export class App {
     }
     if (!d.crypto.length) objects.append(h('div', { class: 'warn small' }, t('noCrypto')));
     if (isLossy(d.compression)) objects.append(h('div', { class: 'warn small' }, t('warnLossy', { c: d.compression.replace('_COMPRESSION', '') })));
-    this.leftPanel.replaceChildren(passes, objects);
+    this.leftPanel.replaceChildren(this.layersSection(), passes, objects);
   }
 
   private renderObjectList(list: HTMLElement, names: string[], layer: Layer | null) {
@@ -402,14 +402,28 @@ export class App {
 
   // ---- right panel: layers and adjustments ------------------------------
 
-  private renderRight() {
-    const d = this.doc;
-    if (!d) {
-      this.rightPanel.replaceChildren();
-      return;
-    }
+  /** The list of edit layers; shown on the left, above the passes and objects. */
+  private layersSection(): HTMLElement {
     const st = this.history.state;
     const layersSec = h('div', { class: 'section' }, h('div', { class: 'head' }, h('h3', {}, t('layers')), this.btn('+', () => this.addEmptyLayer(), { title: t('addLayer'), cls: 'tiny' })));
+    // history: newest first, click a step to go back to it (or forward again)
+    const steps = this.history.timeline();
+    if (steps.length > 1) {
+      layersSec.append(
+        h('div', { class: 'subhead' }, t('history')),
+        h('div', { class: 'steps' }, ...[...steps].reverse().map((x) =>
+          h('button', {
+            class: `step ${x.state}`,
+            title: t('histGoTip'),
+            onclick: () => {
+              this.history.goTo(x.at);
+              this.renderAll();
+              this.needComposite = true;
+            },
+          }, x.label))),
+      );
+    }
+    layersSec.append(h('div', { class: 'subhead' }, t('layers')));
     if (!st.layers.length) layersSec.append(h('div', { class: 'muted small' }, t('noLayers')));
     const list = h('div', { class: 'layers' });
     for (const l of [...st.layers].reverse()) {
@@ -450,12 +464,21 @@ export class App {
           this.btn(t('deleteLayer'), () => this.deleteLayer(layer), { cls: 'small' }),
           this.btn(t('resetAll'), () => {
             layer.adjust = { ...defaultAdjust(), physical: layer.adjust.physical };
-            this.changed(true);
+            this.changed(true, `${layer.name}: ${t('resetAll')}`);
           }, { cls: 'small', title: t('resetTip') }),
         ),
       );
     }
-    const parts: Node[] = [layersSec];
+    return layersSec;
+  }
+
+  private renderRight() {
+    if (!this.doc) {
+      this.rightPanel.replaceChildren();
+      return;
+    }
+    const layer = this.activeLayer();
+    const parts: Node[] = [];
     const tab: PanelTab = layer ? this.tab : 'picture';
     parts.push(
       h('div', { class: 'tabs' }, ...PANEL_TABS.map((v) =>
@@ -726,8 +749,8 @@ export class App {
   }
 
   /** Call after any edit. Commits an undo step and schedules a backup. */
-  private changed(rerender: boolean) {
-    this.history.commit();
+  private changed(rerender: boolean, label?: string) {
+    this.history.commit(label ?? this.activeLayer()?.name ?? t('edit'));
     this.needComposite = true;
     if (rerender) this.renderAll();
     else this.renderToolbar();
@@ -757,6 +780,7 @@ export class App {
   private addEmptyLayer() {
     const st = this.history.state;
     const l = createLayer(`${t('newLayerName')} ${st.layers.length + 1}`, this.defaultSource());
+    this.history.commit(t('histNewLayer'));
     st.layers.push(l);
     st.activeLayer = l.id;
     this.changed(true);
@@ -1143,7 +1167,7 @@ export class App {
       a.cover = { ...defaultCover(), ...a.cover, textureId: tex.id, textureName: tex.name, texW: tex.mmW, texH: tex.mmH };
       a.replace = false;
     }
-    this.changed(true);
+    this.changed(true, `${layer.name}: ${tex ? tex.name : t('coverNone')}`);
   }
 
   /** A covering without a picture: starts from the object's own colour. */
@@ -1167,7 +1191,7 @@ export class App {
       [c.length, c.width] = zig(v) ? [600, 120] : [1285, 192];
       Object.assign(c, { gap: 1.5, variation: 25 });
     }
-    this.changed(true);
+    this.changed(true, `${layer.name}: ${t(`ly_${v}` as Key)}`);
   }
 
   private async addTextures(layer: Layer) {
