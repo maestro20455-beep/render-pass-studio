@@ -11,7 +11,7 @@ import { assemble } from './assemble';
 import { aoLayer, componentLayer, COMPONENTS, LAYER_COMPONENTS, Component } from './passes';
 import { parseProject, projectKey, ProjectFile, serializeProject } from './project';
 import { blobToDataUrl, dataUrlToBlob, libAll, libDelete, libPut, LibTexture, makeTexture } from './library';
-import { fitSurface, SurfaceGeo } from './surface';
+import { fitSurface, Surface } from './surface';
 import { Adjust, Cover, CoverLayout, createLayer, defaultAdjust, defaultCover, defaultGlobal, History, initialState, Layer, MaskSource } from './state';
 
 type Child = Node | string | null | undefined | false;
@@ -84,7 +84,9 @@ export class App {
   private pickerTab: PickerTab = (JSON.parse(localStorage.getItem('rps.picker') || '{}') as { tab?: PickerTab }).tab ?? 'square';
 
   private library: LibTexture[] = [];
-  private surfaces = new Map<string, SurfaceGeo | null>();
+  private surfaces = new Map<string, Surface | null>();
+  private sceneSize = 0; // extent of everything visible, scene units
+  private showOutline = localStorage.getItem('rps.outline') !== 'off';
   private loadingImages = new Set<string>();
   private passVersion = 0;
   private positionAsked = false;
@@ -209,6 +211,7 @@ export class App {
       h('span', { class: 'sep' }),
       this.btn(t('listToggle'), () => this.toggleList(), { active: !this.listCollapsed, title: t('listToggleTip') }),
       this.btn(t('pinsToggle'), () => this.togglePins(), { active: this.showPins, disabled: !hasDoc, title: t('pinsToggleTip') }),
+      this.btn(t('outlineToggle'), () => this.toggleOutline(), { active: this.showOutline, disabled: !hasDoc, title: t('outlineTip') }),
       h('span', { class: 'grow' }),
       desktop
         ? this.btn(this.update ? t('updateAvail') : t('updateCheck'), () => void this.updateClick(), {
@@ -945,7 +948,7 @@ export class App {
       const g = fitSurface(mask, d.width, (i) => sampleLayer(pos, i, 0, 0));
       this.surfaces.set(key, g);
       if (!g) this.toast(t('coverNoPlane'), 'error');
-      else if (g.rms > Math.max(...g.size) * 0.004) this.toast(t('coverCurved'));
+      else if (g.curved > 0.12 || g.planes[0].rms > Math.max(...g.planes[0].size) * 0.004) this.toast(t('coverCurved'));
     }
     const g = this.surfaces.get(key);
     if (!g) return null;
@@ -968,15 +971,21 @@ export class App {
       }
       return null;
     }
-    const mm = this.unitMm(c, g);
-    const grainX = c.texW > c.texH;
-    const h9 = g.h.map((v, i) => (i < 6 ? v * mm : v));
+    if (!this.sceneSize) this.sceneSize = this.measureScene(d, pos);
+    const mm = this.unitMm(c);
+    const tile = c.layout === 'tile';
+    // a tile shows the picture the way it is, turned only when their proportions differ
+    const grainX = tile ? c.texW > c.texH === c.length > c.width || c.texW === c.texH || c.length === c.width : c.texW > c.texH;
     return {
       texKey,
-      h: h9,
-      center: [g.cx, g.cy],
-      layout: ['sheet', 'plank', 'herringbone', 'chevron'].indexOf(c.layout),
-      board: [Math.max(c.length, c.width, 10), Math.max(Math.min(c.length, c.width), 10)],
+      faces: g.planes.map((p) => ({
+        h: p.h.map((v, i) => (i < 6 ? v * mm : v)),
+        center: [p.cx, p.cy] as [number, number],
+        edges: p.edges.map((e) => [e.a, e.b, e.c * mm] as [number, number, number]),
+      })),
+      index: g.index,
+      layout: ['sheet', 'plank', 'herringbone', 'chevron', 'tile'].indexOf(c.layout),
+      board: tile ? [Math.max(c.length, 10), Math.max(c.width, 10)] : [Math.max(c.length, c.width, 10), Math.max(Math.min(c.length, c.width), 10)],
       texMM: grainX ? [c.texW, c.texH] : [c.texH, c.texW],
       grainX,
       // the zigzag of a herringbone runs along the room at 0 degrees
@@ -990,11 +999,24 @@ export class App {
     };
   }
 
-  /** Scene units to mm: rooms are metres across, so the size of the surface tells the units. */
-  private unitMm(c: Cover, g: SurfaceGeo): number {
-    if (c.unit) return c.unit;
-    const s = Math.max(...g.size);
-    return s > 1000 ? 1 : s > 25 ? 10 : 1000;
+  /** Scene units to mm: rooms are metres across, so the extent of the scene tells the units. */
+  private unitMm(c: Cover): number {
+    return c.unit || (this.sceneSize > 1000 ? 1 : this.sceneSize > 25 ? 10 : 1000);
+  }
+
+  private measureScene(d: Doc, pos: NonNullable<ReturnType<typeof getLayer>>): number {
+    const axes: number[][] = [[], [], []];
+    const n = d.width * d.height;
+    for (let i = 0; i < n; i += Math.max(1, Math.floor(n / 5000))) {
+      const p = sampleLayer(pos, i, 0, 0);
+      // the sky has no position
+      if (p.every(Number.isFinite) && p.some((v) => v !== 0)) p.forEach((v, k) => axes[k].push(v));
+    }
+    const sizes = axes.map((a) => {
+      a.sort((x, y) => x - y);
+      return a.length ? a[Math.floor((a.length - 1) * 0.95)] - a[Math.floor((a.length - 1) * 0.05)] : 0;
+    });
+    return Math.max(...sizes) || 1;
   }
 
   private setCover(layer: Layer, tex: LibTexture | null) {
@@ -1064,22 +1086,29 @@ export class App {
       const mk = (v: number) => h('input', { type: 'number', min: 10, max: 20000, value: v, onchange: () => {
         const [x, y] = [Number(i1.value), Number(i2.value)];
         if (x >= 10 && y >= 10) set(x, y);
-        this.changed(true);
+        // redrawing the panel now would take the focus away from the field the user is moving to
+        this.changed(false);
       } });
       const i1 = mk(a);
       const i2 = mk(b);
       return h('div', { class: `row pair ${cls}` }, h('span', {}, label), i1, '×', i2);
     };
 
-    box.append(select(t('layout'), (['plank', 'herringbone', 'chevron', 'sheet'] as CoverLayout[]).map((v) => [v, t(`ly_${v}` as Key)]), c.layout, (v) => {
+    box.append(select(t('layout'), (['plank', 'herringbone', 'chevron', 'tile', 'sheet'] as CoverLayout[]).map((v) => [v, t(`ly_${v}` as Key)]), c.layout, (v) => {
       const was = c.layout;
       c.layout = v as CoverLayout;
       const zig = (x: string) => x === 'herringbone' || x === 'chevron';
       if (zig(v) && !zig(was) && c.length > 900) [c.length, c.width] = [600, 120];
       if (v === 'plank' && zig(was) && c.length === 600) [c.length, c.width] = [1285, 192];
+      if (v === 'tile' && was !== 'tile') Object.assign(c, { length: 600, width: 600, gap: 2, variation: 0, angle: 0 });
+      if (was === 'tile' && v !== 'tile' && v !== 'sheet') {
+        [c.length, c.width] = zig(v) ? [600, 120] : [1285, 192];
+        Object.assign(c, { gap: 1.5, variation: 25 });
+      }
     }));
     if (c.layout !== 'sheet') {
-      box.append(pair(t('boardSize'), c.length, c.width, (a, b) => { c.length = Math.max(a, b); c.width = Math.min(a, b); }));
+      if (c.layout === 'tile') box.append(pair(t('tileSize'), c.length, c.width, (a, b) => { [c.length, c.width] = [a, b]; }));
+      else box.append(pair(t('boardSize'), c.length, c.width, (a, b) => { c.length = Math.max(a, b); c.width = Math.min(a, b); }));
       if (c.layout === 'plank') {
         box.append(select(t('rowShift'), [['-1', t('shiftRandom')], ['0.5', '1/2'], [String(1 / 3), '1/3'], ['0', t('shiftNone')]], String(c.shift), (v) => (c.shift = Number(v))));
       }
@@ -1087,13 +1116,13 @@ export class App {
     box.append(
       h('div', { class: 'row buttons angles' }, h('span', {}, t('coverAngle')), ...[0, 45, 90, 135].map((v) => this.btn(String(v), () => { c.angle = v; this.changed(true); }, { cls: 'small', active: c.angle === v }))),
       this.slider('', c.angle, 0, 180, 1, 0, (v) => (c.angle = v), 'adv'),
-      this.slider(t('coverOffX'), c.offX, -1500, 1500, 5, 0, (v) => (c.offX = v), 'adv'),
-      this.slider(t('coverOffY'), c.offY, -1500, 1500, 5, 0, (v) => (c.offY = v), 'adv'),
+      this.slider(t('coverOffX'), c.offX, -1500, 1500, 5, 0, (v) => (c.offX = v), c.layout === 'tile' ? '' : 'adv'),
+      this.slider(t('coverOffY'), c.offY, -1500, 1500, 5, 0, (v) => (c.offY = v), c.layout === 'tile' ? '' : 'adv'),
     );
     if (c.layout !== 'sheet') {
       box.append(
         this.slider(t('coverGap'), c.gap, 0, 10, 0.5, 1.5, (v) => (c.gap = v)),
-        this.slider(t('coverGapDark'), c.gapDark, 0, 100, 1, 60, (v) => (c.gapDark = v), 'adv'),
+        this.slider(t('coverGapDark'), c.gapDark, 0, 100, 1, 60, (v) => (c.gapDark = v), c.layout === 'tile' ? '' : 'adv'),
         this.slider(t('coverVar'), c.variation, 0, 100, 1, 25, (v) => (c.variation = v)),
       );
     }
@@ -1122,6 +1151,7 @@ export class App {
       split: this.split === null ? null : this.split * this.canvas.width,
       showMaskKey: this.showMask && layer ? 'mask:' + layer.id : null,
       hoverKey: this.hoverName ? 'hover' : null,
+      selKey: this.showOutline && !this.viewKey && layer?.mask.source ? 'mask:' + layer.id : null,
       exposure: g.exposure,
       highlights: g.highlights / 100,
       saturation: g.saturation / 100,
@@ -1300,7 +1330,7 @@ export class App {
     if (!d || !p) return;
     const [x, y] = p;
     const active = this.activeLayer();
-    const mode = e.shiftKey || e.ctrlKey || e.metaKey ? 'add' : e.altKey ? 'remove' : 'new';
+    const mode = e.ctrlKey || e.metaKey ? 'toggle' : e.shiftKey ? 'add' : e.altKey ? 'remove' : 'new';
     const src = (mode !== 'new' ? active?.mask.source : null) ?? active?.mask.source ?? this.defaultSource();
     if (!src) return;
     if (src.kind === 'crypto') {
@@ -1312,7 +1342,7 @@ export class App {
       }
     } else {
       const col = sampleLayer(getLayer(d, src.layer), x, y, d.width);
-      this.pickColor(col, src, mode);
+      this.pickColor(col, src, mode === 'toggle' ? 'add' : mode);
     }
   }
 
@@ -1455,6 +1485,13 @@ export class App {
     this.scheduleBackup();
   }
 
+  private toggleOutline() {
+    this.showOutline = !this.showOutline;
+    localStorage.setItem('rps.outline', this.showOutline ? 'on' : 'off');
+    this.renderToolbar();
+    this.needDraw = true;
+  }
+
   private togglePins() {
     this.showPins = !this.showPins;
     localStorage.setItem('rps.pins', this.showPins ? 'on' : 'off');
@@ -1576,6 +1613,7 @@ export class App {
       }
       if (e.code === 'KeyB') this.toggleSplit();
       if (e.code === 'KeyL') this.toggleList();
+      if (e.code === 'KeyC') this.toggleOutline();
       if (e.code === 'KeyP' && this.hoverName) this.togglePin(this.hoverName);
       if (e.code === 'KeyM') {
         this.showMask = !this.showMask;
@@ -1710,6 +1748,7 @@ export class App {
     this.uploadedMasks.clear();
     this.means.clear();
     this.surfaces.clear();
+    this.sceneSize = 0;
     this.positionAsked = false;
     this.viewKey = null;
     this.renderer.setSize(doc.width, doc.height);

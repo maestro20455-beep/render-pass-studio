@@ -19,7 +19,7 @@ html, body, #app { margin: 0; height: 100%; overflow: hidden; }
 #app { display: flex; flex-direction: column; }
 button, select, input { font: inherit; color: inherit; }
 
-.toolbar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: nowrap; overflow-x: auto; }
+.toolbar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .toolbar .brand { white-space: nowrap; font-weight: 600; letter-spacing: .3px; margin-right: 10px; color: var(--accent2); }
 .toolbar .grow { flex: 1; }
 .toolbar .sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }

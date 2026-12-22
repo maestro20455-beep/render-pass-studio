@@ -156,18 +156,22 @@ const COVER_FS = `#version 300 es
 precision highp float;
 precision highp int;
 out vec4 o;
-uniform sampler2D uTex, uMask;
-uniform mat3 uH;            // (pixel - centre, 1) -> surface, mm (homogeneous)
-uniform vec2 uCenter, uOff, uBoard, uTexMM; // board: length, width; texture: along the grain, across
+uniform sampler2D uTex, uMask, uPlane;
+uniform mat3 uH[6];         // per face: (pixel - centre, 1) -> surface, mm (homogeneous)
+uniform vec2 uCenter[6];
+uniform vec3 uEdge[24];     // 4 per face: a*u + b*v + c = distance to the corner with another face, mm
+uniform int uEdgeN[6];
+uniform vec2 uOff, uBoard, uTexMM; // board: length, width; texture: along the grain, across
 uniform float uAngle, uShift, uGap, uGapDark, uVar;
-uniform int uLayout;        // 0 sheet, 1 plank, 2 herringbone, 3 chevron
+uniform int uLayout;        // 0 sheet, 1 plank, 2 herringbone, 3 chevron, 4 tile
+int face;
 uniform bool uGrainX;       // grain runs along the picture's x axis
 float hash(ivec2 p, int s) {
   uint h = uint(p.x) * 0x8da6b343u ^ uint(p.y) * 0xd8163841u ^ uint(s) * 0xcb1ab31fu;
   h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
   return float(h >> 8) / 16777216.0;
 }
-vec2 surf(vec2 px) { vec3 q = uH * vec3(px - uCenter, 1.0); return q.xy / q.z; }
+vec2 surf(vec2 px) { vec3 q = uH[face] * vec3(px - uCenter[face], 1.0); return q.xy / q.z; }
 // share of the footprint fw (mm) covered by a joint whose axis is d mm away
 float joint(float d, float fw) {
   float a = max(d - fw * 0.5, -uGap * 0.5), b = min(d + fw * 0.5, uGap * 0.5);
@@ -179,12 +183,17 @@ vec3 tex(vec2 st, vec2 sx, vec2 sy) { // along, across (mm)
 }
 vec4 cover(vec2 q, vec2 dx, vec2 dy) {
   float L = uBoard.x, W = uBoard.y;
-  if (uLayout == 0) return vec4(tex(q, dx, dy), 1.0);
+  if (uLayout == 0) return vec4(tex(vec2(q.x, uGrainX ? uTexMM.y - q.y : q.y), dx, dy), 1.0);
   ivec2 id = ivec2(0);
   vec2 st = vec2(0.0), dir = vec2(1.0, 0.0);
   float len = L, dEnd = 1e6;
   vec2 endN = vec2(1.0, 0.0);
-  if (uLayout == 1) {
+  if (uLayout == 4) {
+    vec2 c = floor(q / uBoard);
+    id = ivec2(c);
+    st = q - c * uBoard;
+    dEnd = min(st.x, L - st.x);
+  } else if (uLayout == 1) {
     float row = floor(q.y / W);
     float sh = uShift < 0.0 ? hash(ivec2(int(row), 7), 3) : fract(row * uShift);
     float x = q.x + sh * L, col = floor(x / L);
@@ -221,6 +230,7 @@ vec4 cover(vec2 q, vec2 dx, vec2 dy) {
   vec2 nrm = vec2(-dir.y, dir.x);
   vec2 sx = vec2(dot(dx, dir), dot(dx, nrm)), sy = vec2(dot(dy, dir), dot(dy, nrm));
   float dSide = min(st.y, W - st.y);
+  if (uLayout == 4) st.y = W - st.y; // pictures are stored top row first
   float g = max(joint(dSide, abs(sx.y) + abs(sy.y)), joint(dEnd, abs(dot(dx, endN)) + abs(dot(dy, endN))));
   if (hash(id, 5) > 0.5) { st = vec2(len, W) - st; sx = -sx; sy = -sy; }
   // every board is cut from its own place of the sheet; when the picture is smaller it is mirrored
@@ -234,22 +244,36 @@ void main() {
   if (texelFetch(uMask, ip, 0).r <= 0.0) { o = vec4(0.0); return; }
   float ca = cos(uAngle), sa = sin(uAngle);
   mat2 R = mat2(ca, -sa, sa, ca);
+  face = min(int(texelFetch(uPlane, ip, 0).r * 255.0 + 0.5), 5);
   const int N = 3;
   vec4 acc = vec4(0.0);
   for (int j = 0; j < N; j++) for (int i = 0; i < N; i++) {
     vec2 px = vec2(ip) + (vec2(float(i), float(j)) + 0.5) / float(N) - 0.5;
     vec2 a = surf(px);
     float e = 1.0 / float(N);
-    vec2 dx = R * (surf(px + vec2(e, 0.0)) - a), dy = R * (surf(px + vec2(0.0, e)) - a);
-    acc += cover(R * (a - uOff), dx, dy);
+    vec2 dx = surf(px + vec2(e, 0.0)) - a, dy = surf(px + vec2(0.0, e)) - a;
+    vec4 c = cover(R * (a - uOff), R * dx, R * dy);
+    if (uLayout != 0) {
+      // mitred corner: one thin joint, half of it on each face
+      float g = 0.0;
+      for (int k = 0; k < uEdgeN[face]; k++) {
+        vec3 E = uEdge[face * 4 + k];
+        g = max(g, joint(dot(E.xy, a) + E.z, abs(dot(E.xy, dx)) + abs(dot(E.xy, dy))));
+      }
+      float was = 1.0 - c.a;
+      c.rgb *= (1.0 - max(g, was) * uGapDark) / max(1.0 - was * uGapDark, 1e-3);
+      c.a = min(c.a, 1.0 - g);
+    }
+    acc += c;
   }
   o = acc / float(N * N);
 }`;
 
 export interface CoverUniforms {
   texKey: string;
-  h: number[]; // row-major, output in mm
-  center: [number, number];
+  faces: { h: number[]; center: [number, number]; edges: [number, number, number][] }[]; // h: row-major, output in mm
+  /** Face number per pixel, null when there is only one. */
+  index: Uint8Array | null;
   layout: number;
   board: [number, number];
   texMM: [number, number]; // along the grain, across
@@ -344,10 +368,10 @@ void main() {
 const DISPLAY_FS = `#version 300 es
 precision highp float;
 out vec4 o;
-uniform sampler2D uImg, uOrig, uMask, uHover;
+uniform sampler2D uImg, uOrig, uMask, uHover, uSel;
 uniform vec2 uImgSize, uPan;
 uniform float uZoom, uCanvasH, uSplit, uExposure, uHighlights, uSat, uContrast;
-uniform bool uShowMask, uRawDisplay, uFlipForExport, uHoverOn;
+uniform bool uShowMask, uRawDisplay, uFlipForExport, uHoverOn, uSelOn;
 ${COMMON}
 vec3 tone(vec3 c) {
   c *= uExposure;
@@ -357,6 +381,24 @@ vec3 tone(vec3 c) {
   vec3 e = toSRGB(c);
   e = (e - 0.5) * (1.0 + uContrast) + 0.5;
   return clamp(e, 0.0, 1.0);
+}
+// x: inside, y: contour. Blurs the coverage (gaussian, sigma 1.6 image px), then draws the 50% iso-line with a
+// constant on-screen width: one smooth contour, independent of the pixel grid and of the shown layer
+vec2 outline(sampler2D tex, vec2 uv) {
+  const float SG = 1.6;
+  float sm = 0.0, ws = 0.0, gx = 0.0, gy = 0.0;
+  for (int j = -4; j <= 4; j++) {
+    for (int i = -4; i <= 4; i++) {
+      vec2 p = vec2(float(i), float(j));
+      float w = exp(-dot(p, p) / (2.0 * SG * SG));
+      float v = texture(tex, uv + p / uImgSize).r;
+      sm += w * v; ws += w; gx += w * p.x * v; gy += w * p.y * v;
+    }
+  }
+  float m = sm / ws;
+  float g = length(vec2(gx, gy)) / (SG * SG * ws);
+  float dist = (m - 0.5) / max(g, 0.02) * uZoom;
+  return vec2(smoothstep(0.3, 0.7, m), (1.0 - smoothstep(0.5, 1.6, abs(dist))) * smoothstep(0.015, 0.05, g));
 }
 void main() {
   vec2 frag = vec2(gl_FragCoord.x, uFlipForExport ? gl_FragCoord.y : uCanvasH - gl_FragCoord.y);
@@ -375,25 +417,11 @@ void main() {
     float m = texture(uMask, uv).r;
     c = mix(c, vec3(1.0, 0.25, 0.55), m * 0.5);
   }
+  if (uSelOn) c = mix(c, vec3(1.0, 0.82, 0.45), outline(uSel, uv).y * 0.9);
   if (uHoverOn) {
-    // blur the coverage (gaussian, sigma 1.6 image px), then draw the 50% iso-line with a constant
-    // on-screen width: one smooth contour, independent of the pixel grid and of the shown layer
-    const float SG = 1.6;
-    float sm = 0.0, ws = 0.0, gx = 0.0, gy = 0.0;
-    for (int j = -4; j <= 4; j++) {
-      for (int i = -4; i <= 4; i++) {
-        vec2 p = vec2(float(i), float(j));
-        float w = exp(-dot(p, p) / (2.0 * SG * SG));
-        float v = texture(uHover, uv + p / uImgSize).r;
-        sm += w * v; ws += w; gx += w * p.x * v; gy += w * p.y * v;
-      }
-    }
-    float m = sm / ws;
-    float g = length(vec2(gx, gy)) / (SG * SG * ws);
-    float dist = (m - 0.5) / max(g, 0.02) * uZoom;
-    float edge = (1.0 - smoothstep(0.5, 1.6, abs(dist))) * smoothstep(0.015, 0.05, g);
-    c = mix(c, vec3(1.0), smoothstep(0.3, 0.7, m) * 0.16);
-    c = mix(c, vec3(1.0, 0.82, 0.45), edge * 0.9);
+    vec2 q = outline(uHover, uv);
+    c = mix(c, vec3(1.0), q.x * 0.16);
+    c = mix(c, vec3(1.0, 0.82, 0.45), q.y * 0.9);
   }
   if (uSplit >= 0.0 && abs(frag.x - uSplit) < 1.0) c = vec3(1.0);
   o = vec4(c, 1.0);
@@ -429,6 +457,8 @@ export interface DisplayOptions {
   split: number | null;
   showMaskKey: string | null;
   hoverKey?: string | null;
+  /** Mask outlined permanently (the selected objects). */
+  selKey?: string | null;
   exposure: number;
   highlights: number;
   saturation: number;
@@ -508,7 +538,10 @@ export class Renderer {
     const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
     for (let i = 0; i < n; i++) {
       const info = gl.getActiveUniform(prog, i)!;
-      loc[info.name] = gl.getUniformLocation(prog, info.name);
+      for (let k = 0; k < info.size; k++) {
+        const name = info.size > 1 ? info.name.replace('[0]', `[${k}]`) : info.name;
+        loc[name] = gl.getUniformLocation(prog, name);
+      }
     }
     return { prog, loc };
   }
@@ -639,7 +672,7 @@ export class Renderer {
   /** Forgets everything derived for coverings of layers that are not in the list. */
   keepCovers(ids: Set<string>) {
     for (const k of [...this.textures.keys()]) {
-      const m = /^cv[alr]:(.*)$/.exec(k);
+      const m = /^cv[alri]:(.*)$/.exec(k);
       if (m && !ids.has(m[1])) this.deleteTexture(k);
     }
     for (const k of [...this.coverKeys.keys()]) if (!ids.has(k.slice(2))) this.coverKeys.delete(k);
@@ -689,7 +722,12 @@ export class Renderer {
       }
     }
 
-    const coverKey = JSON.stringify([maskVersion, { ...c, clean: 0 }]);
+    const coverKey = JSON.stringify([maskVersion, { ...c, clean: 0, index: !!c.index }]);
+    if (this.coverKeys.get('i:' + id) !== maskVersion) {
+      this.coverKeys.set('i:' + id, maskVersion);
+      this.deleteTexture('cvi:' + id);
+      if (c.index) this.textures.set('cvi:' + id, this.tex8(this.width, this.height, c.index, gl.R8, gl.RED));
+    }
     if (this.coverKeys.get('a:' + id) !== coverKey) {
       this.coverKeys.set('a:' + id, coverKey);
       if (!this.textures.has('cva:' + id)) this.textures.set('cva:' + id, this.texHalf(this.width, this.height, null));
@@ -700,8 +738,14 @@ export class Renderer {
       gl.uniform1i(q.loc.uMask, 1);
       this.bind(0, this.images.get(c.texKey), this.black);
       this.bind(1, mask, this.emptyMask);
-      gl.uniformMatrix3fv(q.loc.uH, true, c.h);
-      gl.uniform2f(q.loc.uCenter, ...c.center);
+      gl.uniform1i(q.loc.uPlane, 2);
+      this.bind(2, this.textures.get('cvi:' + id), this.emptyMask);
+      c.faces.forEach((f, i) => {
+        gl.uniformMatrix3fv(q.loc[`uH[${i}]`], true, f.h);
+        gl.uniform2f(q.loc[`uCenter[${i}]`], ...f.center);
+        gl.uniform1i(q.loc[`uEdgeN[${i}]`], f.edges.length);
+        f.edges.forEach((e, k) => gl.uniform3f(q.loc[`uEdge[${i * 4 + k}]`], ...e));
+      });
       gl.uniform2f(q.loc.uOff, ...c.offset);
       gl.uniform2f(q.loc.uBoard, ...c.board);
       gl.uniform2f(q.loc.uTexMM, ...c.texMM);
@@ -881,6 +925,10 @@ export class Renderer {
     const hoverTex = o.hoverKey && !forExport ? this.textures.get(o.hoverKey) : undefined;
     this.bind(3, hoverTex, this.emptyMask);
     gl.uniform1i(p.loc.uHoverOn, hoverTex ? 1 : 0);
+    const selTex = o.selKey && !forExport ? this.textures.get(o.selKey) : undefined;
+    gl.uniform1i(p.loc.uSel, 4);
+    this.bind(4, selTex, this.emptyMask);
+    gl.uniform1i(p.loc.uSelOn, selTex ? 1 : 0);
     this.bind(0, viewTex ?? result, this.black);
     this.bind(1, this.textures.get('beauty'), this.black);
     this.bind(2, o.showMaskKey ? this.textures.get(o.showMaskKey) : undefined, this.emptyMask);

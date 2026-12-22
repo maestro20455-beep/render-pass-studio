@@ -38,15 +38,15 @@ export interface Adjust {
   cover?: Cover | null;
 }
 
-export type CoverLayout = 'sheet' | 'plank' | 'herringbone' | 'chevron';
+export type CoverLayout = 'sheet' | 'plank' | 'herringbone' | 'chevron' | 'tile';
 
 export interface Cover {
   textureId: string;
   /** Kept to show a readable message when the texture is missing on this computer. */
   textureName: string;
   layout: CoverLayout;
-  length: number; // board, mm
-  width: number; // board, mm
+  length: number; // board, mm (tile: width along the wall)
+  width: number; // board, mm (tile: height)
   /** Shift of neighbouring rows, fraction of the length; -1 = random. */
   shift: number;
   angle: number; // degrees
