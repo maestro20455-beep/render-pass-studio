@@ -48,6 +48,9 @@ jobs:
             release/*.exe
           if-no-files-found: error
           retention-days: 30
+      - name: Check that the in-app update really updates
+        timeout-minutes: 6
+        run: node tools/test-update.mjs
       - name: Publish rolling dev release (used by the in-app updater)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash

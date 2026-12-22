@@ -263,11 +263,27 @@ ipcMain.handle('update-install', async (_e, url, name) => {
   if (portable) {
     spawn(file, [], { detached: true, stdio: 'ignore' }).unref();
   } else {
-    // wait for this app to exit, install silently over the old version, start the new one
-    const cmd = `timeout /t 2 /nobreak >nul & start /wait "" "${file}" /S & start "" "${app.getPath('exe')}"`;
-    spawn('cmd.exe', ['/d', '/s', '/c', cmd], { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true }).unref();
+    // the installer's own update mode: waits for this program to close, keeps shortcuts, starts the new version
+    const args = ['--updated', '/S', '--force-run'];
+    const forAll = /^[a-z]:\\program files/i.test(app.getPath('exe'));
+    if (forAll) {
+      // installed for all users: Windows has to ask for administrator rights
+      const ps = `Start-Process -FilePath '${file.replace(/'/g, "''")}' -ArgumentList ${args.map((a) => `'${a}'`).join(',')} -Verb RunAs`;
+      await new Promise((ok, fail) => {
+        const c = spawn('powershell.exe', ['-NoProfile', '-Command', ps], { stdio: 'ignore', windowsHide: true });
+        c.once('error', fail);
+        c.once('exit', (code) => (code ? fail(new Error('UPDATE_DENIED')) : ok()));
+      });
+    } else {
+      await new Promise((ok, fail) => {
+        const c = spawn(file, args, { detached: true, stdio: 'ignore' });
+        c.once('error', fail);
+        c.once('spawn', () => (c.unref(), ok()));
+      });
+    }
   }
-  setTimeout(() => app.quit(), 300);
+  // exit, not quit: unsaved edits would cancel quitting and leave the files locked (a backup was made before)
+  setTimeout(() => app.exit(0), 300);
 });
 
 ipcMain.handle('get-initial-file', () => {
