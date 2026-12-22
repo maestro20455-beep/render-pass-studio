@@ -141,4 +141,18 @@ input[type=range].cp-hue { background: linear-gradient(to right,#f00,#ff0,#0f0,#
 .tile.on { border-color: var(--accent); }
 .row.pair input { width: 64px; }
 input[type=number] { background: var(--panel2); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; }
-.cover { padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--line); }
+.tabs { display: grid; grid-template-columns: repeat(4, 1fr); position: sticky; top: 0; z-index: 2; background: var(--panel); border-bottom: 1px solid var(--line); }
+.tabs button { padding: 10px 2px 8px; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted); cursor: pointer; font: inherit; }
+.tabs button:hover:not(:disabled) { color: inherit; }
+.tabs button.on { color: var(--accent2); border-bottom-color: var(--accent); }
+.tabs button:disabled { opacity: .35; cursor: default; }
+.layouts { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; margin: 6px 0; }
+.layout { display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 5px 0 4px; background: var(--panel2); border: 2px solid var(--line); border-radius: 5px; font-size: 11px; cursor: pointer; }
+.layout:hover { border-color: var(--muted); }
+.layout.on { border-color: var(--accent); }
+.layout svg { width: 36px; height: 28px; overflow: hidden; fill: none; stroke: currentColor; stroke-width: 1.2; }
+.tile.plain { position: relative; display: flex; align-items: center; justify-content: center; text-shadow: 0 0 3px #000; color: #fff; }
+.tile.plain input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.chips .btn { font-size: 11px; padding: 3px 6px; }
+.fold { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.fold summary { cursor: pointer; color: var(--muted); }

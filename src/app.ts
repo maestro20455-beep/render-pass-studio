@@ -5,7 +5,7 @@ import type { LoadMode } from './exr/wanted';
 import { Renderer, LayerUniforms, CoverUniforms, DisplayOptions, PassUniforms } from './gl';
 import { getLang, hasKey, Key, setLang, t } from './i18n';
 import { cryptoById, cryptoNameAt, MaskCache, maskedMean, objectAnchor } from './masks';
-import { createColorPicker, PickerTab } from './colorpicker';
+import { createColorPicker, PickerTab, hexToRgb255, rgbToHex } from './colorpicker';
 import { desktop, filesFromDrop, listBackups, pathOf, pickFile, pickFiles, readBackup, saveAs, writeBackup } from './platform';
 import { assemble } from './assemble';
 import { aoLayer, componentLayer, COMPONENTS, LAYER_COMPONENTS, Component } from './passes';
@@ -50,6 +50,18 @@ function formatSize(bytes: number) {
 
 const BACKUP_INTERVAL = 30_000;
 
+type PanelTab = 'material' | 'color' | 'light' | 'picture';
+const PANEL_TABS: PanelTab[] = ['material', 'color', 'light', 'picture'];
+
+const icon = (d: string) => `<svg viewBox="0 0 36 28"><rect x="1" y="1" width="34" height="26" rx="2"/><path d="${d}"/></svg>`;
+const LAYOUT_ICONS: Record<CoverLayout, string> = {
+  sheet: icon(''),
+  plank: icon('M1 9.7H35M1 18.3H35M22 1V9.7M11 9.7V18.3M27 18.3V27'),
+  herringbone: icon('M1 13L13 1M1 25L25 1M11 27L35 3M23 27L35 15M7 7L15 15M13 13L21 21M19 7L27 15M13 1L21 9M25 13L33 21M7 19L15 27M25 1L33 9'),
+  chevron: icon('M12.3 1V27M23.7 1V27M1 9L12.3 1L23.7 9L35 1M1 18L12.3 10L23.7 18L35 10M1 27L12.3 19L23.7 27L35 19'),
+  tile: icon('M1 14H35M12.3 1V27M23.7 1V27'),
+};
+
 export class App {
   private doc: Doc | null = null;
   private renderer!: Renderer;
@@ -80,6 +92,8 @@ export class App {
   private scrollToSelected = false;
   private update: { latest: string; name: string; url: string; size: number } | null = null;
   private buildSha = '';
+  private tab: PanelTab = (localStorage.getItem('rps.tab') as PanelTab) || 'material';
+  private folds = new Set<string>();
   private pickerOpen = (JSON.parse(localStorage.getItem('rps.picker') || '{}') as { open?: boolean }).open ?? false;
   private pickerTab: PickerTab = (JSON.parse(localStorage.getItem('rps.picker') || '{}') as { tab?: PickerTab }).tab ?? 'square';
 
@@ -223,8 +237,7 @@ export class App {
       this.btn(t('simple'), () => this.setMode(true), { active: this.simple }),
       this.btn(t('advanced'), () => this.setMode(false), { active: !this.simple }),
       h('span', { class: 'sep' }),
-      this.btn('RU', () => this.setLanguage('ru'), { active: getLang() === 'ru' }),
-      this.btn('EN', () => this.setLanguage('en'), { active: getLang() === 'en' }),
+      this.btn(getLang() === 'ru' ? 'EN' : 'RU', () => this.setLanguage(getLang() === 'ru' ? 'en' : 'ru'), { title: t('language') }),
     );
   }
 
@@ -431,14 +444,42 @@ export class App {
           this.btn(t('rename'), () => this.renameLayer(layer), { cls: 'small' }),
           this.btn(t('duplicateLayer'), () => this.duplicateLayer(layer), { cls: 'small' }),
           this.btn(t('deleteLayer'), () => this.deleteLayer(layer), { cls: 'small' }),
+          this.btn(t('reset'), () => {
+            layer.adjust = { ...defaultAdjust(), physical: layer.adjust.physical };
+            this.changed(true);
+          }, { cls: 'small', title: t('resetTip') }),
         ),
       );
     }
     const parts: Node[] = [layersSec];
-    if (layer) parts.push(this.layerProps(layer));
-    parts.push(this.globalProps());
-    parts.push(this.passProps());
+    const tab: PanelTab = layer ? this.tab : 'picture';
+    parts.push(
+      h('div', { class: 'tabs' }, ...PANEL_TABS.map((v) =>
+        h('button', {
+          class: tab === v ? 'on' : '',
+          disabled: !layer && v !== 'picture',
+          title: t(`tabTip_${v}` as Key),
+          onclick: () => {
+            this.tab = v;
+            localStorage.setItem('rps.tab', v);
+            this.renderRight();
+          },
+        }, t(`tab_${v}` as Key)))),
+    );
+    if (tab === 'picture') parts.push(this.globalProps(), this.passProps());
+    else parts.push(this.layerProps(layer!, tab));
+    const top = this.rightPanel.scrollTop;
     this.rightPanel.replaceChildren(...parts);
+    this.rightPanel.scrollTop = top;
+  }
+
+  /** Collapsible group; stays open or closed while the panel is redrawn. */
+  private fold(key: string, title: string, ...items: (Node | string)[]) {
+    return h('details', {
+      class: 'fold',
+      open: this.folds.has(key),
+      ontoggle: (e: Event) => void ((e.target as HTMLDetailsElement).open ? this.folds.add(key) : this.folds.delete(key)),
+    }, h('summary', {}, title), ...items);
   }
 
   private slider(label: string, value: number, min: number, max: number, step: number, def: number, set: (v: number) => void, cls = '') {
@@ -483,13 +524,94 @@ export class App {
     );
   }
 
-  private layerProps(layer: Layer) {
+  private layerProps(layer: Layer, tab: PanelTab) {
+    const a = layer.adjust;
+    const physicalOk = this.hasPhysical();
+    const sec = h('div', { class: 'section' });
+    if (tab === 'material') {
+      sec.append(this.coverProps(layer), this.selectionProps(layer));
+      return sec;
+    }
+    if (tab === 'light') {
+      sec.append(...this.layerLight(layer));
+      return sec;
+    }
+
+    // replace color: picker only (square, wheel, sliders)
+    const replaceLabel = this.check(t('replaceColor'), a.replace, (v) => (a.replace = v), { rerender: false });
+    const replaceBox = replaceLabel.querySelector('input')!;
+    sec.append(
+      h('div', { class: 'row' }, replaceLabel),
+      createColorPicker({
+        value: a.replaceColor,
+        open: this.pickerOpen,
+        tab: this.pickerTab,
+        onInput: (hex) => {
+          a.replaceColor = hex;
+          a.replace = true;
+          replaceBox.checked = true;
+          this.needComposite = true;
+        },
+        onCommit: () => this.changed(false),
+        onUi: (open, tab) => {
+          this.pickerOpen = open;
+          this.pickerTab = tab;
+          localStorage.setItem('rps.picker', JSON.stringify({ open, tab }));
+        },
+        onCopy: (hex) => this.copyText(hex),
+      }),
+    );
+    sec.append(this.slider(t('keepTexture'), a.keepTexture, 0, 100, 1, 70, (v) => (a.keepTexture = v)));
+
+    // adjustments
+    sec.append(
+      this.check(t('physical'), a.physical && physicalOk, (v) => (a.physical = v), {
+        disabled: !physicalOk,
+        cls: 'adv',
+        title: physicalOk ? '' : t('physicalHint'),
+      }),
+    );
+    if (!physicalOk) sec.append(h('div', { class: 'muted small' }, t('physicalHint')));
+
+    sec.append(this.slider(t('hue'), a.hue, -180, 180, 1, 0, (v) => (a.hue = v)));
+    sec.append(this.slider(t('saturation'), a.saturation, -100, 100, 1, 0, (v) => (a.saturation = v)));
+    sec.append(this.slider(t('lightness'), a.lightness, -100, 100, 1, 0, (v) => (a.lightness = v)));
+    sec.append(this.slider(t('brightness'), a.brightness, -200, 200, 1, 0, (v) => (a.brightness = v), 'adv'));
+    sec.append(this.slider(t('contrast'), a.contrast, -100, 100, 1, 0, (v) => (a.contrast = v), 'adv'));
+
+    // colorize
+    sec.append(this.check(t('colorize'), a.colorize, (v) => (a.colorize = v), { cls: 'adv' }));
+    if (a.colorize) {
+      sec.append(this.slider(t('hue'), a.colorizeHue, 0, 360, 1, 30, (v) => (a.colorizeHue = v), 'adv'));
+      sec.append(this.slider(t('saturation'), a.colorizeSat, 0, 100, 1, 50, (v) => (a.colorizeSat = v), 'adv'));
+    }
+
+    sec.append(this.slider(t('opacity') + ', %', a.opacity, 0, 100, 1, 100, (v) => (a.opacity = v)));
+    return sec;
+  }
+
+  private layerLight(layer: Layer): Node[] {
     const d = this.doc!;
     const a = layer.adjust;
-    const m = layer.mask;
-    const physicalOk = this.hasPhysical();
-    const sec = h('div', { class: 'section' }, h('h3', {}, `${t('layerProps')}: ${layer.name}`));
+    const sec = h('div', {});
+    if (d.roles.reflect !== null && getLayer(d, d.roles.reflect)) {
+      sec.append(this.slider(t('reflections') + ', %', a.reflections, 0, 300, 1, 100, (v) => (a.reflections = v)));
+    }
+    // render elements inside this layer only
+    const lc = LAYER_COMPONENTS.filter((c) => componentLayer(d, c));
+    if (lc.length || aoLayer(d)) {
+      a.passGain ??= {};
+      for (const c of lc) sec.append(this.slider(t(`cmp_${c}` as Key) + ', %', a.passGain[c] ?? 100, 0, 300, 1, 100, (v) => (a.passGain[c] = v)));
+      if (aoLayer(d)) sec.append(this.slider(t('cmp_ao'), a.ao ?? 0, 0, 100, 1, 0, (v) => (a.ao = v)));
+    }
+    if (!sec.childElementCount) sec.append(h('div', { class: 'muted small' }, t('noComponents')));
+    return [sec];
+  }
 
+  private selectionProps(layer: Layer) {
+    const d = this.doc!;
+    const m = layer.mask;
+    const sec = h('div', {});
     // selection source
     const srcSel = h('select', {
       onchange: (e: Event) => {
@@ -528,77 +650,7 @@ export class App {
     sec.append(this.slider(t('feather'), m.feather, 0, 50, 1, 0, (v) => (m.feather = v), 'adv'));
     if (m.source?.kind === 'color') sec.append(this.slider(t('tolerance'), m.tolerance, 0.001, 0.2, 0.001, 0.02, (v) => (m.tolerance = v), 'adv'));
 
-    sec.append(this.coverProps(layer));
-
-    // adjustments
-    sec.append(
-      this.check(t('physical'), a.physical && physicalOk, (v) => (a.physical = v), {
-        disabled: !physicalOk,
-        title: physicalOk ? '' : t('physicalHint'),
-      }),
-    );
-    if (!physicalOk) sec.append(h('div', { class: 'muted small' }, t('physicalHint')));
-
-    sec.append(this.slider(t('hue'), a.hue, -180, 180, 1, 0, (v) => (a.hue = v)));
-    sec.append(this.slider(t('saturation'), a.saturation, -100, 100, 1, 0, (v) => (a.saturation = v)));
-    sec.append(this.slider(t('lightness'), a.lightness, -100, 100, 1, 0, (v) => (a.lightness = v)));
-    sec.append(this.slider(t('brightness'), a.brightness, -200, 200, 1, 0, (v) => (a.brightness = v), 'adv'));
-    sec.append(this.slider(t('contrast'), a.contrast, -100, 100, 1, 0, (v) => (a.contrast = v), 'adv'));
-
-    // replace color: picker only (square, wheel, sliders)
-    const replaceLabel = this.check(t('replaceColor'), a.replace, (v) => (a.replace = v), { rerender: false });
-    const replaceBox = replaceLabel.querySelector('input')!;
-    sec.append(
-      h('div', { class: 'row' }, replaceLabel),
-      createColorPicker({
-        value: a.replaceColor,
-        open: this.pickerOpen,
-        tab: this.pickerTab,
-        onInput: (hex) => {
-          a.replaceColor = hex;
-          a.replace = true;
-          replaceBox.checked = true;
-          this.needComposite = true;
-        },
-        onCommit: () => this.changed(false),
-        onUi: (open, tab) => {
-          this.pickerOpen = open;
-          this.pickerTab = tab;
-          localStorage.setItem('rps.picker', JSON.stringify({ open, tab }));
-        },
-        onCopy: (hex) => this.copyText(hex),
-      }),
-    );
-    sec.append(this.slider(t('keepTexture'), a.keepTexture, 0, 100, 1, 70, (v) => (a.keepTexture = v)));
-
-    // colorize
-    sec.append(this.check(t('colorize'), a.colorize, (v) => (a.colorize = v), { cls: 'adv' }));
-    if (a.colorize) {
-      sec.append(this.slider(t('hue'), a.colorizeHue, 0, 360, 1, 30, (v) => (a.colorizeHue = v), 'adv'));
-      sec.append(this.slider(t('saturation'), a.colorizeSat, 0, 100, 1, 50, (v) => (a.colorizeSat = v), 'adv'));
-    }
-
-    if (d.roles.reflect !== null && getLayer(d, d.roles.reflect)) {
-      sec.append(this.slider(t('reflections') + ', %', a.reflections, 0, 300, 1, 100, (v) => (a.reflections = v)));
-    }
-    sec.append(this.slider(t('opacity') + ', %', a.opacity, 0, 100, 1, 100, (v) => (a.opacity = v)));
-
-    // render elements inside this layer only
-    const lc = LAYER_COMPONENTS.filter((c) => componentLayer(d, c));
-    if (lc.length || aoLayer(d)) {
-      a.passGain ??= {};
-      sec.append(h('div', { class: 'subhead' }, t('layerPasses')));
-      for (const c of lc) sec.append(this.slider(t(`cmp_${c}` as Key) + ', %', a.passGain[c] ?? 100, 0, 300, 1, 100, (v) => (a.passGain[c] = v)));
-      if (aoLayer(d)) sec.append(this.slider(t('cmp_ao'), a.ao ?? 0, 0, 100, 1, 0, (v) => (a.ao = v)));
-    }
-    sec.append(
-      this.btn(t('reset'), () => {
-        const keep = a.physical;
-        layer.adjust = { ...defaultAdjust(), physical: keep };
-        this.changed(true);
-      }, { cls: 'small' }),
-    );
-    return sec;
+    return this.fold('selection', t('selection'), sec);
   }
 
   private globalProps() {
@@ -797,7 +849,7 @@ export class App {
     const physicalOk = this.hasPhysical();
     this.syncPassTextures();
     const uniforms: LayerUniforms[] = [];
-    this.renderer.coverUse = new Set(st.layers.flatMap((l) => (l.adjust.cover ? ['tex:' + l.adjust.cover.textureId] : [])));
+    this.renderer.coverUse = new Set(st.layers.flatMap((l) => (l.adjust.cover ? ['tex:' + (l.adjust.cover.textureId || l.adjust.cover.color)] : [])));
     this.renderer.keepCovers(new Set(st.layers.filter((l) => l.adjust.cover).map((l) => l.id)));
     for (const l of st.layers) {
       const specKey = JSON.stringify(l.mask);
@@ -871,19 +923,25 @@ export class App {
     return sec;
   }
 
+  /** Mean colour of the selected objects, sRGB 0..1. */
+  private meanColor(l: Layer, physical: boolean): [number, number, number] {
+    const key = JSON.stringify(l.mask) + physical;
+    if (!this.means.has(key)) {
+      const mean = maskedMean(this.doc!, physical ? this.doc!.roles.albedo : this.doc!.roles.beauty, this.masks!.get(l.mask));
+      this.means.set(key, mean.map(linToSrgb) as [number, number, number]);
+    }
+    return this.means.get(key)!;
+  }
+
   private layerUniforms(l: Layer, physicalOk: boolean): LayerUniforms {
     const a: Adjust = l.adjust;
     const physical = a.physical && physicalOk;
     let meanEnc: [number, number, number] = [0.5, 0.5, 0.5];
     const cover = this.coverUniforms(l);
-    if (a.replace && cover) meanEnc = this.library.find((x) => x.id === a.cover!.textureId)?.mean ?? meanEnc;
+    if (a.replace && cover && !a.cover!.textureId) meanEnc = hexToRgb255(a.cover!.color).map((v) => v / 255) as [number, number, number];
+    else if (a.replace && cover) meanEnc = this.library.find((x) => x.id === a.cover!.textureId)?.mean ?? meanEnc;
     else if (a.replace) {
-      const key = JSON.stringify(l.mask) + physical;
-      if (!this.means.has(key)) {
-        const mean = maskedMean(this.doc!, physical ? this.doc!.roles.albedo : this.doc!.roles.beauty, this.masks!.get(l.mask));
-        this.means.set(key, mean.map(linToSrgb) as [number, number, number]);
-      }
-      meanEnc = this.means.get(key)!;
+      meanEnc = this.meanColor(l, physical);
     }
     return {
       maskKey: 'mask:' + l.id,
@@ -954,7 +1012,8 @@ export class App {
     if (!g) return null;
 
     const tex = this.library.find((x) => x.id === c.textureId);
-    const texKey = 'tex:' + c.textureId;
+    const texKey = 'tex:' + (c.textureId || c.color);
+    if (!c.textureId && !this.renderer.hasImage(texKey)) this.renderer.setSolid(texKey, hexToRgb255(c.color));
     if (!this.renderer.hasImage(texKey)) {
       if (tex && !this.loadingImages.has(texKey)) {
         this.loadingImages.add(texKey);
@@ -1029,6 +1088,30 @@ export class App {
     this.changed(true);
   }
 
+  /** A covering without a picture: starts from the object's own colour. */
+  private setPlainCover(layer: Layer, color?: string): Cover {
+    const a = layer.adjust;
+    color ??= rgbToHex(...(this.meanColor(layer, true).map((v) => v * 255) as [number, number, number]));
+    a.cover = { ...defaultCover(), ...a.cover, textureId: '', textureName: '', color };
+    a.replace = false;
+    return a.cover;
+  }
+
+  private setLayout(layer: Layer, v: CoverLayout) {
+    const c = layer.adjust.cover ?? this.setPlainCover(layer);
+    const was = c.layout;
+    c.layout = v;
+    const zig = (x: string) => x === 'herringbone' || x === 'chevron';
+    if (zig(v) && !zig(was) && c.length > 900) [c.length, c.width] = [600, 120];
+    if (v === 'plank' && zig(was) && c.length === 600) [c.length, c.width] = [1285, 192];
+    if (v === 'tile' && was !== 'tile') Object.assign(c, { length: 600, width: 600, gap: 2, variation: 0, angle: 0 });
+    if (was === 'tile' && v !== 'tile' && v !== 'sheet') {
+      [c.length, c.width] = zig(v) ? [600, 120] : [1285, 192];
+      Object.assign(c, { gap: 1.5, variation: 25 });
+    }
+    this.changed(true);
+  }
+
   private async addTextures(layer: Layer) {
     const files = await pickFiles('image/*');
     let last: LibTexture | null = null;
@@ -1049,14 +1132,35 @@ export class App {
 
   private coverProps(layer: Layer): HTMLElement {
     const d = this.doc!;
-    const box = h('div', { class: 'cover' }, h('div', { class: 'subhead' }, t('cover')));
+    const box = h('div', { class: 'cover' });
     if (!this.hasPhysical() || !this.positionLayer(d)) {
       box.append(h('div', { class: 'muted small' }, t(this.hasPhysical() ? 'coverNeedPos' : 'coverNeedLight')));
       return box;
     }
     const c = layer.adjust.cover;
+    box.append(
+      h('div', { class: 'subhead' }, t('layout')),
+      h('div', { class: 'layouts' }, ...(['sheet', 'plank', 'herringbone', 'chevron', 'tile'] as CoverLayout[]).map((v) => {
+        const b = h('button', { class: `layout ${c?.layout === v ? 'on' : ''}`, title: t(`ly_${v}` as Key), onclick: () => this.setLayout(layer, v) });
+        b.innerHTML = LAYOUT_ICONS[v];
+        b.append(h('span', {}, t(`lyb_${v}` as Key)));
+        return b;
+      })),
+      h('div', { class: 'subhead' }, t('coverTexture')),
+    );
     const tiles = h('div', { class: 'tiles' });
     tiles.append(h('button', { class: `tile none ${c ? '' : 'on'}`, onclick: () => this.setCover(layer, null) }, t('coverNone')));
+    const plain = c && !c.textureId;
+    const colorInput = h('input', {
+      type: 'color',
+      value: plain ? c.color : '#b8b0a6',
+      oninput: (e: Event) => {
+        this.setPlainCover(layer, (e.target as HTMLInputElement).value);
+        this.needComposite = true;
+      },
+      onchange: () => this.changed(true),
+    });
+    tiles.append(h('label', { class: `tile plain ${plain ? 'on' : ''}`, title: t('coverPlainTip'), style: plain ? `background:${c.color}` : '' }, h('span', {}, t('coverPlain')), colorInput));
     for (const x of this.library) {
       tiles.append(
         h('button', {
@@ -1075,9 +1179,9 @@ export class App {
     }
     tiles.append(h('button', { class: 'tile none', title: t('coverAdd'), onclick: () => void this.addTextures(layer) }, '+'));
     box.append(tiles);
-    if (!this.library.length) box.append(h('div', { class: 'muted small' }, t('coverHint')));
+    if (!c && !this.library.length) box.append(h('div', { class: 'muted small' }, t('coverHint')));
     if (!c) return box;
-    if (!this.library.some((x) => x.id === c.textureId)) box.append(h('div', { class: 'muted small' }, t('coverMissing', { n: c.textureName })));
+    if (c.textureId && !this.library.some((x) => x.id === c.textureId)) box.append(h('div', { class: 'muted small' }, t('coverMissing', { n: c.textureName })));
 
     const select = (label: string, opts: [string, string][], value: string, set: (v: string) => void, cls = '') =>
       h('label', { class: `row ${cls}` }, h('span', {}, label), h('select', { onchange: (e: Event) => { set((e.target as HTMLSelectElement).value); this.changed(true); } },
@@ -1094,49 +1198,43 @@ export class App {
       return h('div', { class: `row pair ${cls}` }, h('span', {}, label), i1, '×', i2);
     };
 
-    box.append(select(t('layout'), (['plank', 'herringbone', 'chevron', 'tile', 'sheet'] as CoverLayout[]).map((v) => [v, t(`ly_${v}` as Key)]), c.layout, (v) => {
-      const was = c.layout;
-      c.layout = v as CoverLayout;
-      const zig = (x: string) => x === 'herringbone' || x === 'chevron';
-      if (zig(v) && !zig(was) && c.length > 900) [c.length, c.width] = [600, 120];
-      if (v === 'plank' && zig(was) && c.length === 600) [c.length, c.width] = [1285, 192];
-      if (v === 'tile' && was !== 'tile') Object.assign(c, { length: 600, width: 600, gap: 2, variation: 0, angle: 0 });
-      if (was === 'tile' && v !== 'tile' && v !== 'sheet') {
-        [c.length, c.width] = zig(v) ? [600, 120] : [1285, 192];
-        Object.assign(c, { gap: 1.5, variation: 25 });
-      }
-    }));
     if (c.layout !== 'sheet') {
-      if (c.layout === 'tile') box.append(pair(t('tileSize'), c.length, c.width, (a, b) => { [c.length, c.width] = [a, b]; }));
-      else box.append(pair(t('boardSize'), c.length, c.width, (a, b) => { c.length = Math.max(a, b); c.width = Math.min(a, b); }));
+      const tile = c.layout === 'tile';
+      const presets: [number, number][] = tile
+        ? [[600, 600], [600, 1200], [1200, 600], [300, 600], [200, 200]]
+        : c.layout === 'plank' ? [[1285, 192], [1380, 193], [2200, 200]] : [[600, 120], [450, 90], [700, 140]];
+      box.append(
+        h('div', { class: 'subhead' }, t('grpSize')),
+        pair(t(tile ? 'tileSize' : 'boardSize'), c.length, c.width, (a, b) => { [c.length, c.width] = tile ? [a, b] : [Math.max(a, b), Math.min(a, b)]; }),
+        h('div', { class: 'row buttons chips' }, ...presets.map(([a, b]) =>
+          this.btn(`${a}×${b}`, () => { [c.length, c.width] = [a, b]; this.changed(true); }, { cls: 'small', active: c.length === a && c.width === b }))),
+        h('div', { class: 'subhead' }, t('grpJoint')),
+        this.slider(t('coverGap'), c.gap, 0, 10, 0.5, 1.5, (v) => (c.gap = v)),
+        this.slider(t('coverGapDark'), c.gapDark, 0, 100, 1, 60, (v) => (c.gapDark = v)),
+      );
       if (c.layout === 'plank') {
         box.append(select(t('rowShift'), [['-1', t('shiftRandom')], ['0.5', '1/2'], [String(1 / 3), '1/3'], ['0', t('shiftNone')]], String(c.shift), (v) => (c.shift = Number(v))));
       }
     }
     box.append(
+      h('div', { class: 'subhead' }, t('grpPlace')),
       h('div', { class: 'row buttons angles' }, h('span', {}, t('coverAngle')), ...[0, 45, 90, 135].map((v) => this.btn(String(v), () => { c.angle = v; this.changed(true); }, { cls: 'small', active: c.angle === v }))),
-      this.slider('', c.angle, 0, 180, 1, 0, (v) => (c.angle = v), 'adv'),
-      this.slider(t('coverOffX'), c.offX, -1500, 1500, 5, 0, (v) => (c.offX = v), c.layout === 'tile' ? '' : 'adv'),
-      this.slider(t('coverOffY'), c.offY, -1500, 1500, 5, 0, (v) => (c.offY = v), c.layout === 'tile' ? '' : 'adv'),
-    );
-    if (c.layout !== 'sheet') {
-      box.append(
-        this.slider(t('coverGap'), c.gap, 0, 10, 0.5, 1.5, (v) => (c.gap = v)),
-        this.slider(t('coverGapDark'), c.gapDark, 0, 100, 1, 60, (v) => (c.gapDark = v), c.layout === 'tile' ? '' : 'adv'),
-        this.slider(t('coverVar'), c.variation, 0, 100, 1, 25, (v) => (c.variation = v)),
-      );
-    }
-    box.append(
-      this.slider(t('coverClean'), c.clean, 0, 100, 1, 60, (v) => (c.clean = v)),
-      pair(t('coverTexSize'), c.texW, c.texH, (a, b) => {
-        [c.texW, c.texH] = [a, b];
-        const x = this.library.find((q) => q.id === c.textureId);
-        if (x) {
-          [x.mmW, x.mmH] = [a, b];
-          void libPut(x);
-        }
-      }, 'adv'),
-      select(t('coverUnit'), [['0', t('unitAuto')], ['1', 'mm'], ['10', 'cm'], ['1000', 'm']], String(c.unit), (v) => (c.unit = Number(v)), 'adv'),
+      this.slider(t('coverOffX'), c.offX, -1500, 1500, 5, 0, (v) => (c.offX = v)),
+      this.slider(t('coverOffY'), c.offY, -1500, 1500, 5, 0, (v) => (c.offY = v)),
+      this.fold('coverMore', t('grpMore'),
+        this.slider(t('coverAngleFine'), c.angle, 0, 180, 1, 0, (v) => (c.angle = v)),
+        c.layout !== 'sheet' ? this.slider(t('coverVar'), c.variation, 0, 100, 1, 25, (v) => (c.variation = v)) : '',
+        this.slider(t('coverClean'), c.clean, 0, 100, 1, 60, (v) => (c.clean = v)),
+        c.textureId ? pair(t('coverTexSize'), c.texW, c.texH, (a, b) => {
+          [c.texW, c.texH] = [a, b];
+          const x = this.library.find((q) => q.id === c.textureId);
+          if (x) {
+            [x.mmW, x.mmH] = [a, b];
+            void libPut(x);
+          }
+        }) : '',
+        select(t('coverUnit'), [['0', t('unitAuto')], ['1', 'mm'], ['10', 'cm'], ['1000', 'm']], String(c.unit), (v) => (c.unit = Number(v)), 'adv'),
+      ),
     );
     return box;
   }

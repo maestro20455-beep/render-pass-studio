@@ -41,7 +41,9 @@ export interface Adjust {
 export type CoverLayout = 'sheet' | 'plank' | 'herringbone' | 'chevron' | 'tile';
 
 export interface Cover {
+  /** Empty: a plain colour instead of a texture. */
   textureId: string;
+  color: string;
   /** Kept to show a readable message when the texture is missing on this computer. */
   textureName: string;
   layout: CoverLayout;
@@ -113,7 +115,7 @@ export function defaultAdjust(): Adjust {
 
 export function defaultCover(): Cover {
   return {
-    textureId: '', textureName: '', layout: 'plank', length: 1285, width: 192, shift: -1, angle: 0, offX: 0, offY: 0,
+    textureId: '', color: '#b8b0a6', textureName: '', layout: 'plank', length: 1285, width: 192, shift: -1, angle: 0, offX: 0, offY: 0,
     gap: 1.5, gapDark: 60, variation: 25, clean: 60, texW: 1000, texH: 1000, unit: 0,
   };
 }

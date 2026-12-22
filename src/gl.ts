@@ -643,8 +643,13 @@ export class Renderer {
     return this.images.has(key);
   }
 
+  /** A plain colour used like a material picture. */
+  setSolid(key: string, rgb: [number, number, number]) {
+    this.setImage(key, new ImageData(new Uint8ClampedArray([...rgb, 255]), 1, 1));
+  }
+
   /** Uploads a material picture (sRGB, mipmaps). Kept across renders. At most 6 stay in video memory. */
-  setImage(key: string, img: ImageBitmap) {
+  setImage(key: string, img: ImageBitmap | ImageData) {
     const gl = this.gl;
     const t = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, t);
@@ -871,12 +876,11 @@ export class Renderer {
       this.bind(0, src, this.black);
       this.bind(1, this.textures.get(l.maskKey), this.emptyMask);
       gl.uniform1i(p.loc.uCover, l.cover ? 1 : 0);
-      if (l.cover) {
-        const id = l.maskKey.slice(5);
-        this.bind(7, this.textures.get('cva:' + id), this.black);
-        this.bind(8, this.textures.get('cvl:' + id), this.black);
-        this.bind(9, this.textures.get('cvr:' + id), this.black);
-      }
+      // always rebound: a leftover from the previous run may be the texture being drawn into
+      const id = l.maskKey.slice(5);
+      this.bind(7, l.cover ? this.textures.get('cva:' + id) : undefined, this.black);
+      this.bind(8, l.cover ? this.textures.get('cvl:' + id) : undefined, this.black);
+      this.bind(9, l.cover ? this.textures.get('cvr:' + id) : undefined, this.black);
       gl.uniform1i(p.loc.uPhysical, l.physical && hasAlbedoLight ? 1 : 0);
       gl.uniform1i(p.loc.uHasReflect, hasReflect && l.reflections !== 1 ? 1 : 0);
       gl.uniform1i(p.loc.uColorize, l.colorize ? 1 : 0);
@@ -905,7 +909,7 @@ export class Renderer {
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.resultIndex = 1 - idx;
-    gl.bindTexture(gl.TEXTURE_2D, this.ping[this.resultIndex].tex);
+    this.bind(0, this.ping[this.resultIndex].tex, this.black);
     gl.generateMipmap(gl.TEXTURE_2D);
     return true;
   }
