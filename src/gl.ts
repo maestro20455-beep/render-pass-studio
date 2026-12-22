@@ -699,7 +699,7 @@ export class Renderer {
     gl.uniform1f(q.loc.uR, radius);
     gl.uniform1f(q.loc.uReach, reach);
     gl.uniform1f(q.loc.uBias, 0.12);
-    gl.uniform1f(q.loc.uK, 4.0);
+    gl.uniform1f(q.loc.uK, 2.0);
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, raw, 0);
     this.bind(0, tp, this.black);
