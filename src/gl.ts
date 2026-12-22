@@ -283,6 +283,7 @@ export interface CoverUniforms {
   shift: number;
   gap: number;
   gapDark: number;
+  gapColor: [number, number, number] | null; // sRGB 0..1
   variation: number;
   clean: number; // 0..1
 }
@@ -302,7 +303,8 @@ uniform sampler2D uIn, uMask, uAlbedo, uLight, uReflect, uBeautyS, uBeautyO, uCo
 uniform bool uCover, uPhysical, uHasReflect, uSplit, uColorize, uReplace;
 uniform float uHue, uSat, uLightness, uBright, uContrast, uOpacity, uReflGain, uKeep;
 uniform vec2 uColorizeHS;
-uniform vec3 uReplaceColor, uMeanEnc;
+uniform vec3 uReplaceColor, uMeanEnc, uGrout;
+uniform bool uGroutOn;
 ${COMMON}
 vec3 adjust(vec3 c, float keep) {
   if (uReplace) {
@@ -337,6 +339,7 @@ void main() {
     // new covering: its own colour under the cleaned light of the scene plus the cleaned reflections
     vec4 cv = texelFetch(uCoverAlb, p, 0);
     vec3 alb = clamp(fromSRGB(adjust(toSRGB(cv.rgb), uKeep)), 0.0, 1.0);
+    if (uGroutOn) alb = mix(fromSRGB(uGrout), alb, cv.a);
     res = alb * texelFetch(uCoverL, p, 0).rgb;
     if (uSplit) res += uReflGain * mix(0.35, 1.0, cv.a) * texelFetch(uCoverR, p, 0).rgb;
     o = vec4(mix(inC.rgb, max(res, vec3(0.0)), m), inC.a);
@@ -727,7 +730,7 @@ export class Renderer {
       }
     }
 
-    const coverKey = JSON.stringify([maskVersion, { ...c, clean: 0, index: !!c.index }]);
+    const coverKey = JSON.stringify([maskVersion, { ...c, clean: 0, index: !!c.index, gapColor: null }]);
     if (this.coverKeys.get('i:' + id) !== maskVersion) {
       this.coverKeys.set('i:' + id, maskVersion);
       this.deleteTexture('cvi:' + id);
@@ -876,6 +879,8 @@ export class Renderer {
       this.bind(0, src, this.black);
       this.bind(1, this.textures.get(l.maskKey), this.emptyMask);
       gl.uniform1i(p.loc.uCover, l.cover ? 1 : 0);
+      gl.uniform1i(p.loc.uGroutOn, l.cover?.gapColor ? 1 : 0);
+      gl.uniform3fv(p.loc.uGrout, l.cover?.gapColor ?? [0, 0, 0]);
       // always rebound: a leftover from the previous run may be the texture being drawn into
       const id = l.maskKey.slice(5);
       this.bind(7, l.cover ? this.textures.get('cva:' + id) : undefined, this.black);

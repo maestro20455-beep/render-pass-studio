@@ -56,6 +56,8 @@ export interface Cover {
   offY: number; // mm
   gap: number; // joint, mm
   gapDark: number; // 0..100
+  /** Joint colour; empty: a darker shade of the covering (gapDark). */
+  gapColor: string;
   variation: number; // tone difference between boards, 0..100
   clean: number; // removal of the old covering's relief, 0..100
   /** Size of the texture picture, mm. */
@@ -116,7 +118,7 @@ export function defaultAdjust(): Adjust {
 export function defaultCover(): Cover {
   return {
     textureId: '', color: '#b8b0a6', textureName: '', layout: 'plank', length: 1285, width: 192, shift: -1, angle: 0, offX: 0, offY: 0,
-    gap: 1.5, gapDark: 60, variation: 25, clean: 60, texW: 1000, texH: 1000, unit: 0,
+    gap: 1.5, gapDark: 60, gapColor: '', variation: 25, clean: 60, texW: 1000, texH: 1000, unit: 0,
   };
 }
 

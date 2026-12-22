@@ -50,6 +50,8 @@ function formatSize(bytes: number) {
 
 const BACKUP_INTERVAL = 30_000;
 
+const GROUTS = ['#e9e6df', '#a8a59e', '#3a3a3a']; // white, grey, graphite
+
 type PanelTab = 'material' | 'color' | 'light' | 'picture';
 const PANEL_TABS: PanelTab[] = ['material', 'color', 'light', 'picture'];
 
@@ -1052,7 +1054,9 @@ export class App {
       offset: [c.offX, c.offY],
       shift: c.shift,
       gap: c.gap,
-      gapDark: c.gapDark / 100,
+      // a coloured joint is mixed in later, over the untouched covering
+      gapDark: c.gapColor ? 0 : c.gapDark / 100,
+      gapColor: c.gapColor ? (hexToRgb255(c.gapColor).map((v) => v / 255) as [number, number, number]) : null,
       variation: c.variation / 100,
       clean: c.clean / 100,
     };
@@ -1210,7 +1214,8 @@ export class App {
           this.btn(`${a}×${b}`, () => { [c.length, c.width] = [a, b]; this.changed(true); }, { cls: 'small', active: c.length === a && c.width === b }))),
         h('div', { class: 'subhead' }, t('grpJoint')),
         this.slider(t('coverGap'), c.gap, 0, 10, 0.5, 1.5, (v) => (c.gap = v)),
-        this.slider(t('coverGapDark'), c.gapDark, 0, 100, 1, 60, (v) => (c.gapDark = v)),
+        this.groutRow(c),
+        c.gapColor ? '' : this.slider(t('coverGapDark'), c.gapDark, 0, 100, 1, 60, (v) => (c.gapDark = v)),
       );
       if (c.layout === 'plank') {
         box.append(select(t('rowShift'), [['-1', t('shiftRandom')], ['0.5', '1/2'], [String(1 / 3), '1/3'], ['0', t('shiftNone')]], String(c.shift), (v) => (c.shift = Number(v))));
@@ -1237,6 +1242,30 @@ export class App {
       ),
     );
     return box;
+  }
+
+  /** Joint colour: a darker shade of the covering, common grouts or any colour. */
+  private groutRow(c: Cover): HTMLElement {
+    const set = (v: string) => {
+      c.gapColor = v;
+      this.changed(true);
+    };
+    const own = c.gapColor && !GROUTS.includes(c.gapColor);
+    return h('div', { class: 'row grouts' }, h('span', {}, t('gapColor')),
+      this.btn(t('gapAuto'), () => set(''), { cls: 'small', active: !c.gapColor, title: t('gapAutoTip') }),
+      ...GROUTS.map((v) => h('button', { class: `grout ${c.gapColor === v ? 'on' : ''}`, title: v, style: `background:${v}`, onclick: () => set(v) })),
+      h('label', { class: `grout own ${own ? 'on' : ''}`, title: t('gapOwn'), style: own ? `background:${c.gapColor}` : '' },
+        own ? '' : '+',
+        h('input', {
+          type: 'color',
+          value: c.gapColor || '#8c8880',
+          oninput: (e: Event) => {
+            c.gapColor = (e.target as HTMLInputElement).value;
+            this.needComposite = true;
+          },
+          onchange: () => this.changed(true),
+        })),
+    );
   }
 
   private displayOptions(): DisplayOptions {
