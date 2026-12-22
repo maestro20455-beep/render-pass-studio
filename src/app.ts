@@ -446,7 +446,7 @@ export class App {
           this.btn(t('rename'), () => this.renameLayer(layer), { cls: 'small' }),
           this.btn(t('duplicateLayer'), () => this.duplicateLayer(layer), { cls: 'small' }),
           this.btn(t('deleteLayer'), () => this.deleteLayer(layer), { cls: 'small' }),
-          this.btn(t('reset'), () => {
+          this.btn(t('resetAll'), () => {
             layer.adjust = { ...defaultAdjust(), physical: layer.adjust.physical };
             this.changed(true);
           }, { cls: 'small', title: t('resetTip') }),
@@ -470,9 +470,24 @@ export class App {
     );
     if (tab === 'picture') parts.push(this.globalProps(), this.passProps());
     else parts.push(this.layerProps(layer!, tab));
+    parts.push(h('div', { class: 'section tab-reset' }, this.btn(t('reset'), () => this.resetTab(tab, layer), { title: t(`resetTip_${tab}` as Key) })));
     const top = this.rightPanel.scrollTop;
     this.rightPanel.replaceChildren(...parts);
     this.rightPanel.scrollTop = top;
+  }
+
+  /** Brings the settings of one tab back to the original render; the other tabs keep theirs. */
+  private resetTab(tab: PanelTab, layer: Layer | null) {
+    const def = defaultAdjust();
+    if (tab === 'picture') this.history.state.global = defaultGlobal();
+    else if (!layer) return;
+    else if (tab === 'material') layer.adjust.cover = null;
+    else if (tab === 'light') Object.assign(layer.adjust, { reflections: def.reflections, passGain: {}, ao: def.ao });
+    else {
+      const { cover, reflections, passGain, ao } = layer.adjust;
+      layer.adjust = { ...def, cover, reflections, passGain, ao };
+    }
+    this.changed(true);
   }
 
   /** Collapsible group; stays open or closed while the panel is redrawn. */
